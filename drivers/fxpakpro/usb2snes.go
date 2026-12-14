@@ -21,6 +21,17 @@ const (
 	OpSTREAM
 	OpTIME
 	OpRESPONSE
+
+	// USB protocol extensions (sd2snes README.USB-Extensions.md):
+	OpSTAT opcode = iota
+	OpCRC32
+	OpTRUNCATE
+	OpSETINFO
+	OpSRAM
+	OpWATCH
+	OpWATCH_GET
+	OpWATCH_PUT
+	OpWATCH_END
 )
 
 type space uint8
@@ -42,7 +53,7 @@ const (
 	FlagCLRX
 	FlagSETX
 	FlagSTREAM_BURST
-	_
+	FlagEXT
 	FlagNORESP
 	FlagDATA64B
 )

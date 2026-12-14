@@ -22,6 +22,9 @@ type AutoCloseableDevice interface {
 	DeviceFilesystem
 	DeviceInfo
 	DeviceNWA
+	DeviceMemoryWatch
+	DeviceSRAM
+	DeviceFilesystemExt
 
 	URI() *url.URL
 	DeviceKey() string
@@ -393,6 +396,101 @@ func (a *autoCloseableDevice) NWACommand(ctx context.Context, cmd string, args s
 				asciiReply, binaryReply != nil, len(binaryReply),
 				err)
 		}
+		return
+	})
+	return
+}
+
+// ext runs f on the device as an implementation of I, or fails with
+// Unimplemented if the device has no such interface.
+func ext[I any](a *autoCloseableDevice, ctx context.Context, name string, args any, f func(i I) error) error {
+	return a.ensureOpened(ctx, func(ctx context.Context, device Device) (err error) {
+		i, ok := device.(I)
+		if !ok {
+			return WithCode(codes.Unimplemented, fmt.Errorf("%s not implemented", name))
+		}
+		if a.logger != nil {
+			a.logger.Printf("%s(%#v) {\n", name, args)
+		}
+		err = f(i)
+		if a.logger != nil {
+			a.logger.Printf("%s(%#v) } -> (%#v)\n", name, args, err)
+		}
+		return
+	})
+}
+
+func (a *autoCloseableDevice) WatchInfo(ctx context.Context) (info WatchInfo, err error) {
+	err = ext(a, ctx, "WatchInfo", nil, func(w DeviceMemoryWatch) (err error) {
+		info, err = w.WatchInfo(ctx)
+		return
+	})
+	return
+}
+
+func (a *autoCloseableDevice) WatchMemory(ctx context.Context, watch MemoryWatch, deliver func(MemoryWatchEvent) error) error {
+	return ext(a, ctx, "WatchMemory", watch, func(w DeviceMemoryWatch) error {
+		return w.WatchMemory(ctx, watch, deliver)
+	})
+}
+
+func (a *autoCloseableDevice) SetSRAMAutoSave(ctx context.Context, mode sni.SRAMAutoSaveMode) (enabled, overridden bool, err error) {
+	err = ext(a, ctx, "SetSRAMAutoSave", mode, func(s DeviceSRAM) (err error) {
+		enabled, overridden, err = s.SetSRAMAutoSave(ctx, mode)
+		return
+	})
+	return
+}
+
+func (a *autoCloseableDevice) SyncSRAM(ctx context.Context) error {
+	return ext(a, ctx, "SyncSRAM", nil, func(s DeviceSRAM) error { return s.SyncSRAM(ctx) })
+}
+
+func (a *autoCloseableDevice) StatFile(ctx context.Context, path string, freeSpace bool) (st FileStat, err error) {
+	err = ext(a, ctx, "StatFile", path, func(f DeviceFilesystemExt) (err error) {
+		st, err = f.StatFile(ctx, path, freeSpace)
+		return
+	})
+	return
+}
+
+func (a *autoCloseableDevice) MoveFile(ctx context.Context, path, newPath string, replace bool) error {
+	return ext(a, ctx, "MoveFile", []string{path, newPath}, func(f DeviceFilesystemExt) error {
+		return f.MoveFile(ctx, path, newPath, replace)
+	})
+}
+
+func (a *autoCloseableDevice) SetFileInfo(ctx context.Context, path string, info SetFileInfo) error {
+	return ext(a, ctx, "SetFileInfo", path, func(f DeviceFilesystemExt) error {
+		return f.SetFileInfo(ctx, path, info)
+	})
+}
+
+func (a *autoCloseableDevice) TruncateFile(ctx context.Context, path string, size uint32) error {
+	return ext(a, ctx, "TruncateFile", path, func(f DeviceFilesystemExt) error {
+		return f.TruncateFile(ctx, path, size)
+	})
+}
+
+func (a *autoCloseableDevice) FileCRC32(ctx context.Context, path string, offset, length uint32) (crc uint32, n uint32, err error) {
+	err = ext(a, ctx, "FileCRC32", path, func(f DeviceFilesystemExt) (err error) {
+		crc, n, err = f.FileCRC32(ctx, path, offset, length)
+		return
+	})
+	return
+}
+
+func (a *autoCloseableDevice) ReadFile(ctx context.Context, path string, offset, length uint32, w io.Writer, sizeReceived SizeReceivedFunc, progress ProgressReportFunc) (n uint32, err error) {
+	err = ext(a, ctx, "ReadFile", path, func(f DeviceFilesystemExt) (err error) {
+		n, err = f.ReadFile(ctx, path, offset, length, w, sizeReceived, progress)
+		return
+	})
+	return
+}
+
+func (a *autoCloseableDevice) WriteFile(ctx context.Context, req WriteFileRequest, r io.Reader, progress ProgressReportFunc) (res WriteFileResult, err error) {
+	err = ext(a, ctx, "WriteFile", req, func(f DeviceFilesystemExt) (err error) {
+		res, err = f.WriteFile(ctx, req, r, progress)
 		return
 	})
 	return

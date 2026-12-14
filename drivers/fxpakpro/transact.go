@@ -97,7 +97,32 @@ func (d *Device) lockOp(ctx context.Context, op string) (context.Context, func()
 	if err := d.lock.LockContext(ctx); err != nil {
 		return ctx, nil, d.callerGaveUp(op, "while waiting for the device", err)
 	}
-	return context.WithValue(ctx, lockedKey, &struct{}{}), d.lock.Unlock, nil
+	return context.WithValue(ctx, lockedKey, &struct{}{}), d.unlockOp, nil
+}
+
+// unlockOp releases the operation lock. If the operation ended the watch
+// session for a legacy command, the session is reopened first, so the watches
+// carry on.
+func (d *Device) unlockOp() {
+	defer d.lock.Unlock()
+	if !d.watch.active() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), noDataTimeout)
+	defer cancel()
+	ctx = context.WithValue(ctx, lockedKey, &struct{}{})
+	_, err := sessionTransact(d, ctx, "resume watches", func(context.Context, *txn, *session) (struct{}, error) {
+		return struct{}{}, nil
+	})
+	if err != nil {
+		log.Printf("%s: resuming the watch session: %v\n", driverName, err)
+		d.watch.failAll(err)
+		if devices.IsFatal(err) {
+			// the stream is in an unknown state; closing the port is the way
+			// back (README.USB-Extensions.md section 9.1)
+			d.f.abandon()
+		}
+	}
 }
 
 // callerGaveUp builds the error returned to a caller whose context ended. It is
@@ -194,8 +219,23 @@ func (t *txn) progress(report devices.ProgressReportFunc) devices.ProgressReport
 // results rather than write them into caller-owned memory; anything it must
 // hand over while still running (streamed file data, progress) goes through t.
 //
+// A legacy command cannot be sent while a watch session is open, so transact
+// ends the session first. The watches get it back when the operation lock is
+// released (see lockOp).
+//
 // The caller must hold d.lock (see lockOp).
 func transact[T any](d *Device, ctx context.Context, op string, fn func(ctx context.Context, t *txn) (T, error)) (res T, err error) {
+	return transactRaw(d, ctx, op, func(ctx context.Context, t *txn) (res T, err error) {
+		if err = d.endSession(ctx); err != nil {
+			return
+		}
+		return fn(ctx, t)
+	})
+}
+
+// transactRaw is transact without regard to the watch session; fn deals with
+// it. See sessionTransact.
+func transactRaw[T any](d *Device, ctx context.Context, op string, fn func(ctx context.Context, t *txn) (T, error)) (res T, err error) {
 	if err = d.port.LockContext(ctx); err != nil {
 		err = d.callerGaveUp(op, "while waiting for an earlier abandoned command to finish", err)
 		return

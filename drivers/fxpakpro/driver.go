@@ -77,6 +77,34 @@ var driverCapabilities = []sni.DeviceCapability{
 	sni.DeviceCapability_PutFile,
 	sni.DeviceCapability_GetFile,
 	sni.DeviceCapability_BootFile,
+	// with firmware that has the USB protocol extensions:
+	sni.DeviceCapability_WatchMemory,
+	sni.DeviceCapability_SRAMControl,
+	sni.DeviceCapability_FilesystemExt,
+}
+
+// capabilitiesFor returns the capabilities of a port whose firmware has the
+// extensions in e. A port that has not been opened yet is assumed to have
+// them all.
+func capabilitiesFor(e extInfo, known bool) (caps []sni.DeviceCapability) {
+	for _, c := range driverCapabilities {
+		switch c {
+		case sni.DeviceCapability_WatchMemory:
+			if known && !e.has(extCapWatch) {
+				continue
+			}
+		case sni.DeviceCapability_SRAMControl:
+			if known && !e.has(extCapSRAM) {
+				continue
+			}
+		case sni.DeviceCapability_FilesystemExt:
+			if known && !e.has(extCapFilesystem|extCapFileEXT) {
+				continue
+			}
+		}
+		caps = append(caps, c)
+	}
+	return
 }
 
 func (d *Driver) HasCapabilities(capabilities ...sni.DeviceCapability) (bool, error) {
@@ -115,11 +143,16 @@ func (d *Driver) Detect() (devs []devices.DeviceDescriptor, err error) {
 		// When more than one fxpakpro is connected only one of the devices gets the SerialNumber="DEMO00000000";
 		// This is likely a bug in serial library.
 		if (port.SerialNumber == "DEMO00000000") || (port.VID == "1209" && port.PID == "5A22") {
+			var e extInfo
+			v, known := knownExt.Load(port.Name)
+			if known {
+				e = v.(extInfo)
+			}
 			devs = append(devs, devices.DeviceDescriptor{
 				Uri:                 url.URL{Scheme: driverName, Host: ".", Path: port.Name},
 				DisplayName:         fmt.Sprintf("%s (%s:%s)", port.Name, port.VID, port.PID),
 				Kind:                d.Kind(),
-				Capabilities:        driverCapabilities[:],
+				Capabilities:        capabilitiesFor(e, known),
 				DefaultAddressSpace: defaultAddressSpace,
 				System:              "snes",
 			})
@@ -273,7 +306,7 @@ func (d *Driver) openDevice(uri *url.URL) (device devices.Device, err error) {
 		return
 	}
 
-	dev := &Device{f: &devicePort{Port: f}}
+	dev := &Device{f: &devicePort{Port: f}, portName: portName}
 
 	// attempt to init the device:
 	if err = dev.Init(); err != nil {

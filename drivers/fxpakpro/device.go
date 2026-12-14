@@ -76,6 +76,19 @@ type Device struct {
 	drainErr error
 
 	f *devicePort
+
+	// portName names the port, for remembering its firmware's extensions.
+	portName string
+
+	// ext is what the firmware supports of the USB protocol extensions, as
+	// its INFO response said at Init.
+	ext extInfo
+
+	// watch holds the running watches (watch.go).
+	watch watchRegistry
+
+	// sess is the open watch session, if any (session.go). Guarded by port.
+	sess *session
 }
 
 func (d *Device) FatalError(cause error) devices.DeviceError {
@@ -101,10 +114,15 @@ func (d *Device) Init() (err error) {
 
 	// run an INFO request to make sure the fxpakpro is in a valid state, else this should
 	// hopefully be a self-healing close/open loop:
-	var version, device, rom string
-	version, device, rom, err = d.info(ctx)
+	var r infoResult
+	r, err = d.infoResult(ctx)
 	if err != nil {
 		return
+	}
+	version, device, rom := r.version, r.device, r.rom
+	d.ext = r.ext
+	if d.portName != "" {
+		knownExt.Store(d.portName, r.ext)
 	}
 	if len(version) == 0 {
 		err = d.FatalError(fmt.Errorf("bad INFO response; device version is empty"))

@@ -106,3 +106,157 @@ type DeviceInfo interface {
 type DeviceNWA interface {
 	NWACommand(ctx context.Context, cmd string, args string, binaryArg []byte) (asciiReply []map[string]string, binaryReply []byte, err error)
 }
+
+// DeviceMemoryWatch is implemented by devices that can read memory by
+// themselves each time an SNES-side counter byte reaches a chosen value, and
+// send it unprompted (DeviceCapability WatchMemory).
+type DeviceMemoryWatch interface {
+	// WatchInfo reports the device's watch limits, which all clients of the
+	// device share.
+	WatchInfo(ctx context.Context) (WatchInfo, error)
+
+	// WatchMemory registers a watch and calls deliver for every event until
+	// ctx ends (returning nil), deliver fails (returning its error), or the
+	// device is lost. deliver is called from one goroutine at a time.
+	WatchMemory(ctx context.Context, watch MemoryWatch, deliver func(MemoryWatchEvent) error) error
+}
+
+type WatchInfo struct {
+	// MaxWatchers is how many distinct (Counter, CounterBits, CounterPhase)
+	// combinations can be watched at once. Watches that share one share a
+	// watcher on the device.
+	MaxWatchers int
+	// MaxRegions is how many regions of up to 256 bytes all watches together
+	// can read, after reads that overlap or touch are combined.
+	MaxRegions int
+	// FrameBudget is about how many bytes per frame the device can send, for
+	// all watches that fire on the same frame and other memory requests
+	// together. Beyond it, events are skipped.
+	FrameBudget int
+}
+
+// MemoryWatch fires whenever (counter & ((1 << CounterBits) - 1)) ==
+// CounterPhase becomes true for the byte at Counter, or with CounterBits 0
+// whenever the byte changes, and reads Reads.
+type MemoryWatch struct {
+	Counter      AddressTuple
+	CounterBits  uint8
+	CounterPhase uint8
+	Reads        []MemoryReadRequest
+}
+
+type MemoryWatchEvent struct {
+	// Counter is the counter value that fired the watch.
+	Counter uint8
+	// Skipped counts matching counter values missed since the previous
+	// event.
+	Skipped uint32
+	// Responses are the reads, in request order.
+	Responses []MemoryReadResponse
+}
+
+// DeviceSRAM is implemented by devices that let the host turn SRAM auto-save
+// off and save SRAM on request (DeviceCapability SRAMControl).
+type DeviceSRAM interface {
+	// SetSRAMAutoSave overrides SRAM auto-save, and reports the resulting
+	// state.
+	SetSRAMAutoSave(ctx context.Context, mode sni.SRAMAutoSaveMode) (enabled, overridden bool, err error)
+
+	// SyncSRAM writes the running game's SRAM to its save file now.
+	SyncSRAM(ctx context.Context) error
+}
+
+// DeviceFilesystemExt is implemented by devices with the extended file
+// operations (DeviceCapability FilesystemExt).
+//
+// Errors carry gRPC codes: NotFound for a missing file or folder,
+// AlreadyExists, FailedPrecondition for a read-only entry or a device that
+// cannot serve files now, InvalidArgument and OutOfRange for bad arguments,
+// Unavailable while MSU-1 is streaming, and DataLoss for a failed verify.
+type DeviceFilesystemExt interface {
+	// StatFile describes a file or folder; "/" is the root folder. With
+	// freeSpace it also reports the card's size and free space, which can
+	// take several seconds the first time after the card is mounted.
+	StatFile(ctx context.Context, path string, freeSpace bool) (FileStat, error)
+
+	// MoveFile moves or renames a file or folder; the destination folder
+	// must exist. With replace an existing destination file is removed first.
+	MoveFile(ctx context.Context, path, newPath string, replace bool) error
+
+	// SetFileInfo sets a file's or folder's time and attributes.
+	SetFileInfo(ctx context.Context, path string, info SetFileInfo) error
+
+	// TruncateFile shortens a file to size bytes.
+	TruncateFile(ctx context.Context, path string, size uint32) error
+
+	// FileCRC32 computes, on the device, the CRC-32 (as zlib's crc32) of
+	// length bytes of a file from offset; length 0 means to the end. It
+	// returns the CRC and the number of bytes it covers.
+	FileCRC32(ctx context.Context, path string, offset, length uint32) (crc uint32, n uint32, err error)
+
+	// ReadFile writes length bytes of a file, from offset, to w; length 0
+	// means to the end of the file. sizeReceived, if not nil, gets the number
+	// of bytes that will be delivered first; progress, if not nil, gets the
+	// bytes delivered so far and that number.
+	ReadFile(ctx context.Context, path string, offset, length uint32, w io.Writer, sizeReceived SizeReceivedFunc, progress ProgressReportFunc) (n uint32, err error)
+
+	// WriteFile writes req.Size bytes from r to a file. progress, if not nil,
+	// gets the bytes sent so far.
+	WriteFile(ctx context.Context, req WriteFileRequest, r io.Reader, progress ProgressReportFunc) (WriteFileResult, error)
+}
+
+// FileStat describes a file or folder.
+type FileStat struct {
+	// Size is the file size in bytes; 0 for a folder.
+	Size uint32
+	// FDate and FTime are the FAT date and time of the last modification,
+	// local time.
+	FDate uint16
+	FTime uint16
+	// Attr are the FAT attributes: $01 read-only, $02 hidden, $04 system,
+	// $10 folder, $20 archive.
+	Attr uint8
+
+	// with freeSpace:
+	ClusterBytes  uint32
+	TotalClusters uint32
+	FreeClusters  uint32
+}
+
+func (s FileStat) IsDir() bool { return s.Attr&0x10 != 0 }
+
+type SetFileInfo struct {
+	SetTime bool
+	FDate   uint16
+	FTime   uint16
+	// SetAttr changes the attributes AttrMask selects ($01, $02, $04, $20)
+	// to their values in Attr.
+	SetAttr  bool
+	Attr     uint8
+	AttrMask uint8
+}
+
+type WriteFileRequest struct {
+	Path string
+	// Offset is where the data goes; it may not be past the end of the file.
+	// A missing file is created.
+	Offset uint32
+	// Size is how many bytes will be written.
+	Size uint32
+	// Truncate creates the file, or empties it if it exists, first. It needs
+	// Offset 0.
+	Truncate bool
+	// Atomic writes to a temporary file in the same folder and moves it over
+	// Path once complete (and, with Verify, checked), so Path never holds a
+	// partial file. It needs Truncate.
+	Atomic bool
+	// Verify checks the written range against a CRC-32 the device computes.
+	Verify bool
+}
+
+type WriteFileResult struct {
+	// CRC32 is the CRC-32 of the data written.
+	CRC32 uint32
+	// Verified is set when the device's CRC-32 of the written range matched.
+	Verified bool
+}

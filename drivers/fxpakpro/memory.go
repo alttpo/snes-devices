@@ -43,13 +43,6 @@ func (d *Device) MultiReadMemory(
 	ctx context.Context,
 	reads ...devices.MemoryReadRequest,
 ) (mrsp []devices.MemoryReadResponse, err error) {
-	// VGETs can only be submitted for one Space at a time so keep track of possibly two VGETs if the Spaces are mixed
-	// in the `reads` slice:
-	chunks := [2][]vgetChunk{
-		make([]vgetChunk, 0, 8), // spaceSNES
-		make([]vgetChunk, 0, 8), // spaceCMD
-	}
-
 	// make all the response structs and preallocate Data buffers:
 	mrsp = make([]devices.MemoryReadResponse, len(reads))
 	for j, read := range reads {
@@ -78,78 +71,47 @@ func (d *Device) MultiReadMemory(
 	}
 	defer unlock()
 
-	// Break up larger reads (> 255 bytes) into 255-byte chunks:
-	for j, request := range reads {
-		startAddr := mrsp[j].DeviceAddress.Address
-
-		// determine the pak Space to read from:
-		pakSpace := SpaceSNES
-		space := spaceSNES
-		if startAddr>>24 == 0x01 {
-			pakSpace = SpaceCMD
-			space = spaceCMD
-			startAddr &= 0x00_FFFFFF
-		}
-
-		addr := startAddr
-		size := request.Size
-
-		for size > 0 {
-			chunkSize := 255
-			if size < chunkSize {
-				chunkSize = size
-			}
-
-			// 4-byte struct: 1 byte size, 3 byte address
-			chunks[space] = append(chunks[space], vgetChunk{
-				target: mrsp[j].Data[int(addr-startAddr):],
-				size:   byte(chunkSize),
-				addr:   addr,
-			})
-
-			if len(chunks[space]) == 8 {
-				err = d.vget(subctx, pakSpace, chunks[space]...)
-				if err != nil {
-					return
-				}
-
-				// reset chunks:
-				chunks[space] = chunks[space][0:0]
-			}
-
-			size -= 255
-			addr += 255
-		}
+	// Regions can only be read from one space at a time, so collect the SNES
+	// and CMD space reads separately:
+	var regions [2][]region
+	var targets [2][][]byte
+	limit := d.regionLimit()
+	for j := range reads {
+		space, addr := splitSpace(mrsp[j].DeviceAddress.Address)
+		regions[space] = splitRegions(addr, len(mrsp[j].Data), limit, regions[space])
+		targets[space] = append(targets[space], mrsp[j].Data)
 	}
 
-	if len(chunks[spaceSNES]) > 0 {
-		err = d.vget(subctx, SpaceSNES, chunks[spaceSNES]...)
-		if err != nil {
-			return
+	for space, pakSpace := range [2]space{SpaceSNES, SpaceCMD} {
+		if len(regions[space]) == 0 {
+			continue
 		}
-	}
-
-	if len(chunks[spaceCMD]) > 0 {
-		err = d.vget(subctx, SpaceCMD, chunks[spaceCMD]...)
+		var data []byte
+		data, err = d.readRegions(subctx, pakSpace, regions[space])
 		if err != nil {
-			return
+			return nil, err
+		}
+		for _, t := range targets[space] {
+			data = data[copy(t, data):]
 		}
 	}
 
 	return
 }
 
+// splitSpace tells a CMD space address ($01xxxxxx) from an SNES one, and
+// returns the address within its space.
+func splitSpace(addr uint32) (subspace, uint32) {
+	if addr>>24 == 0x01 {
+		return spaceCMD, addr & 0x00_FFFFFF
+	}
+	return spaceSNES, addr
+}
+
 func (d *Device) MultiWriteMemory(
 	ctx context.Context,
 	writes ...devices.MemoryWriteRequest,
 ) (mrsp []devices.MemoryWriteResponse, err error) {
-	// VPUTs can only be submitted for one Space at a time so keep track of possibly two VPUTs if the Spaces are mixed
-	// in the `reads` slice:
-	chunks := [2][]vputChunk{
-		make([]vputChunk, 0, 8), // spaceSNES
-		make([]vputChunk, 0, 8), // spaceCMD
-	}
-
 	// make all the response structs:
 	mrsp = make([]devices.MemoryWriteResponse, len(writes))
 	for j, write := range writes {
@@ -182,7 +144,9 @@ func (d *Device) MultiWriteMemory(
 	// pick out WRAM writes:
 	wramWrites := make([]devices.MemoryWriteRequest, 0, len(writes))
 
-	// Break up larger writes (> 255 bytes) into 255-byte chunks:
+	var regions [2][]region
+	var data [2][]byte
+	limit := d.regionLimit()
 	for j, request := range writes {
 		startAddr := mrsp[j].DeviceAddress.Address
 
@@ -195,54 +159,16 @@ func (d *Device) MultiWriteMemory(
 			continue
 		}
 
-		pakSpace := SpaceSNES
-		space := spaceSNES
-		if startAddr>>24 == 0x01 {
-			pakSpace = SpaceCMD
-			space = spaceCMD
-			startAddr &= 0x00_FFFFFF
-		}
-
-		addr := startAddr
-		size := len(request.Data)
-
-		for size > 0 {
-			chunkSize := 255
-			if size < chunkSize {
-				chunkSize = size
-			}
-
-			// 4-byte struct: 1 byte size, 3 byte address
-			chunks[space] = append(chunks[space], vputChunk{
-				addr: addr,
-				// target offset to write to in Data[] for MemoryWriteResponse:
-				data: request.Data[int(addr-startAddr) : int(addr-startAddr)+chunkSize],
-			})
-
-			if len(chunks[space]) == 8 {
-				err = d.vput(subctx, pakSpace, chunks[space]...)
-				if err != nil {
-					return
-				}
-				// reset chunks:
-				chunks[space] = chunks[space][0:0]
-			}
-
-			size -= 255
-			addr += 255
-		}
+		space, addr := splitSpace(startAddr)
+		regions[space] = splitRegions(addr, len(request.Data), limit, regions[space])
+		data[space] = append(data[space], request.Data...)
 	}
 
-	if len(chunks[spaceSNES]) > 0 {
-		err = d.vput(subctx, SpaceSNES, chunks[spaceSNES]...)
-		if err != nil {
-			return
+	for space, pakSpace := range [2]space{SpaceSNES, SpaceCMD} {
+		if len(regions[space]) == 0 {
+			continue
 		}
-	}
-
-	if len(chunks[spaceCMD]) > 0 {
-		err = d.vput(subctx, SpaceCMD, chunks[spaceCMD]...)
-		if err != nil {
+		if err = d.writeRegions(subctx, pakSpace, regions[space], data[space]); err != nil {
 			return
 		}
 	}
@@ -268,29 +194,9 @@ func (d *Device) MultiWriteMemory(
 			)
 		}
 
-		chunks := make([]vputChunk, 0, 8)
-		startAddr := uint32(0x2C00)
-		addr := startAddr
-		data := code[:a.Len()]
-		size := len(data)
-		for size > 0 {
-			chunkSize := 255
-			if size < chunkSize {
-				chunkSize = size
-			}
-
-			// 4-byte struct: 1 byte size, 3 byte address
-			chunks = append(chunks, vputChunk{
-				addr: addr,
-				// target offset to write to in Data[] for MemoryWriteResponse:
-				data: data[int(addr-startAddr) : int(addr-startAddr)+chunkSize],
-			})
-
-			size -= 255
-			addr += 255
-		}
-
-		if actual, expected := len(chunks), 8; actual > expected {
+		codeBytes := code[:a.Len()]
+		codeRegions := splitRegions(0x2C00, len(codeBytes), 255, nil)
+		if actual, expected := len(codeRegions), 8; actual > expected {
 			return nil, fmt.Errorf(
 				"fxpakpro: too many VPUT chunks to write WRAM data with; %d > %d",
 				actual,
@@ -318,7 +224,7 @@ func (d *Device) MultiWriteMemory(
 		}
 
 		// VPUT command to CMD space:
-		err = d.vput(awaitctx, SpaceCMD, chunks...)
+		err = d.writeRegions(awaitctx, SpaceCMD, codeRegions, codeBytes)
 		if err != nil {
 			awaitcancel()
 			err = fmt.Errorf("fxpakpro: could not VPUT to USB EXE: %w", err)
@@ -351,8 +257,6 @@ func (d *Device) awaitUSBEXE(ctx context.Context) (ok bool, err error) {
 	ctx, task := trace.NewTask(ctx, "awaitUSBEXE")
 	defer task.End()
 
-	check := make([]byte, 1)
-
 	deadline, hasDeadline := ctx.Deadline()
 	if !hasDeadline {
 		deadline = time.Now().Add(time.Second * 5)
@@ -360,7 +264,8 @@ func (d *Device) awaitUSBEXE(ctx context.Context) (ok bool, err error) {
 
 	for time.Now().Before(deadline) {
 		tmpctx, tmpcancel := context.WithTimeout(ctx, time.Second)
-		err = d.vget(tmpctx, SpaceCMD, vgetChunk{addr: 0x2C00, size: 1, target: check})
+		var check []byte
+		check, err = d.readRegions(tmpctx, SpaceCMD, []region{{addr: 0x2C00, size: 1}})
 		tmpcancel()
 		if err != nil {
 			return

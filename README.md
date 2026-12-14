@@ -10,7 +10,8 @@ SNES device drivers shared by [SNI](https://github.com/alttpo/sni) and [o2](http
 | `mapping` | ROM memory mapping detection and address translation between address spaces |
 | `config` | The `Config` interface drivers read settings through |
 | `protos/sni` | Generated Go code for SNI's gRPC API (`sni.proto`) |
-| `drivers/fxpakpro` | FX Pak Pro / SD2SNES over USB serial |
+| `drivers/fxpakpro` | FX Pak Pro / SD2SNES over USB serial, and (as `fxpaktcp`) emulators that serve the same protocol over TCP; uses the firmware's USB protocol extensions (watches, SRAM control, more file operations) when it has them |
+| `drivers/fxpakpro/fxpaksim` | A simulated FX Pak with the USB protocol extensions, on TCP, for tests |
 | `drivers/retroarch` | RetroArch network commands (registered as `ra`) |
 | `drivers/emunwa` | Emulators implementing the Emulator Network Access protocol |
 | `drivers/luabridge` | Emulators running SNI's Lua bridge script |
@@ -23,7 +24,7 @@ SNES device drivers shared by [SNI](https://github.com/alttpo/sni) and [o2](http
 Drivers are not registered automatically. A host application:
 
 1. installs its configuration with `config.Set(...)`;
-2. calls `DriverInit()` for each driver it wants (each driver may decline to register based on its configuration);
+2. calls `DriverInit()` for each driver it wants (and `fxpakpro.TCPDriverInit()` for `fxpaktcp`) (each driver may decline to register based on its configuration);
 3. lists drivers with `devices.Drivers()`, detects devices with `Driver.Detect()` and opens one with
    `Driver.Device(uri)`.
 
@@ -40,6 +41,8 @@ maps them to its own sources (for example SNI reads `SNI_*` environment variable
 | `fxpakpro_disable` | fxpakpro | do not register |
 | `fxpakpro_read_timeout`, `fxpakpro_write_timeout` | fxpakpro | I/O timeouts (durations) |
 | `fxpakpro_honor_caller_deadline`, `fxpakpro_chunk_delay` | fxpakpro | see `drivers/fxpakpro/driver.go` |
+| `fxpaktcp_disable` | fxpaktcp | do not register (`fxpakpro.TCPDriverInit`) |
+| `fxpaktcp_hosts` | fxpaktcp | comma-separated `host:port` list to probe (default `127.0.0.1:24940`; empty for none); the fxpakpro timeouts apply |
 | `retroarch_disable` | retroarch | do not register |
 | `retroarch_hosts` | retroarch | comma-separated `host:port` list to probe |
 | `retroarch_detect_log` | retroarch | log detection attempts |

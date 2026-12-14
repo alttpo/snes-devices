@@ -39,18 +39,23 @@ func (d *Device) FetchFields(ctx context.Context, fields ...sni.Field) (values [
 
 type infoResult struct {
 	version, device, rom string
+	ext                  extInfo
 }
 
 func (d *Device) info(ctx context.Context) (version, device, rom string, err error) {
+	r, err := d.infoResult(ctx)
+	return r.version, r.device, r.rom, err
+}
+
+func (d *Device) infoResult(ctx context.Context) (r infoResult, err error) {
 	ctx, unlock, err := d.lockOp(ctx, "info")
 	if err != nil {
 		return
 	}
 	defer unlock()
 
-	var r infoResult
 	r, err = transact(d, ctx, "info", d.infoIO)
-	return r.version, r.device, r.rom, err
+	return
 }
 
 // infoIO performs the INFO exchange. It is called from within a transaction,
@@ -99,6 +104,8 @@ func (d *Device) infoIO(ctx context.Context, _ *txn) (r infoResult, err error) {
 
 	deviceB := sb[260+64 : 260+64+64]
 	r.device = string(deviceB[:clen(deviceB)])
+
+	r.ext = parseExtInfo(sb)
 
 	return
 }

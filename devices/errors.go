@@ -59,3 +59,16 @@ func (e *Error) IsFatal() bool { return e.isFatal }
 
 func DeviceNonFatal(msg string, cause error) DeviceError { return &Error{msg, cause, false} }
 func DeviceFatal(msg string, cause error) DeviceError    { return &Error{msg, cause, true} }
+
+// CodeOf returns the gRPC code err carries: OK for nil, the code of the first
+// CodedError in its chain, or Unknown.
+func CodeOf(err error) codes.Code {
+	if err == nil {
+		return codes.OK
+	}
+	var ce *CodedError
+	if errors.As(err, &ce) {
+		return ce.Code
+	}
+	return codes.Unknown
+}
