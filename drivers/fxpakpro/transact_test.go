@@ -129,7 +129,7 @@ func (p *fakePak) stats() (commands int, violations []string) {
 
 func newFakeDevice() (*Device, *fakePak) {
 	p := &fakePak{}
-	return &Device{f: &devicePort{Port: p}}, p
+	return newDevice(&devicePort{Port: p}, ""), p
 }
 
 // wantCallerGaveUp checks that err is the error a caller gets when its own
@@ -437,4 +437,22 @@ func TestTransact_abandonedReaderIsZeroFilled(t *testing.T) {
 	if src.Len() != 4 {
 		t.Errorf("caller's reader has %d bytes left; want 4 (untouched after it gave up)", src.Len())
 	}
+}
+
+// testUnlocks holds the unlock functions of the devices lockDev has locked.
+var testUnlocks sync.Map
+
+// lockDev takes d's operation lock, as a client operation does.
+func lockDev(d *Device) {
+	_, unlock, err := d.lockOp(context.Background(), "test")
+	if err != nil {
+		panic(err)
+	}
+	testUnlocks.Store(d, unlock)
+}
+
+// unlockDev releases the lock lockDev took.
+func unlockDev(d *Device) {
+	u, _ := testUnlocks.LoadAndDelete(d)
+	u.(func())()
 }

@@ -5,7 +5,7 @@ import (
 	"fmt"
 )
 
-func (d *Device) ResetSystem(ctx context.Context) (err error) {
+func (d *Device) resetSystem(ctx context.Context) (err error) {
 	sb := make([]byte, 512)
 	sb[0], sb[1], sb[2], sb[3] = byte('U'), byte('S'), byte('B'), byte('A')
 	sb[4] = byte(OpRESET)
@@ -47,7 +47,7 @@ func (d *Device) ResetSystem(ctx context.Context) (err error) {
 	return
 }
 
-func (d *Device) ResetToMenu(ctx context.Context) (err error) {
+func (d *Device) resetToMenu(ctx context.Context) (err error) {
 	sb := make([]byte, 512)
 	sb[0], sb[1], sb[2], sb[3] = byte('U'), byte('S'), byte('B'), byte('A')
 	sb[4] = byte(OpMENU_RESET)
@@ -87,6 +87,27 @@ func (d *Device) ResetToMenu(ctx context.Context) (err error) {
 		return
 	})
 	return
+}
+
+func (d *Device) ResetSystem(ctx context.Context) error {
+	if ok, err := d.Device.TryResetSystem(ctx); ok || err != nil {
+		return err
+	}
+	return d.resetSystem(ctx)
+}
+
+func (d *Device) ResetToMenu(ctx context.Context) error {
+	if ok, err := d.Device.TryResetToMenu(ctx); ok || err != nil {
+		return err
+	}
+	return d.resetToMenu(ctx)
+}
+
+func (d *Device) BootFile(ctx context.Context, path string) error {
+	if ok, err := d.Device.TryBootFile(ctx, path); ok || err != nil {
+		return err
+	}
+	return d.boot(ctx, path)
 }
 
 func (d *Device) PauseUnpause(ctx context.Context, pausedState bool) (bool, error) {

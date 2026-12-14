@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/alttpo/snes-devices/devices"
+	"github.com/alttpo/snes-devices/remex"
 	"go.bug.st/serial"
 	"log"
 	"sync/atomic"
@@ -42,14 +43,14 @@ func (p *devicePort) Write(b []byte) (int, error) {
 	return p.Port.Write(b)
 }
 
-// abandon marks the port unusable and closes it in the background.
+// Abandon marks the port unusable and closes it in the background.
 //
 // The close cannot be synchronous. A Write that is stuck because the device
 // stopped draining its USB endpoint keeps the handle busy, and close() then
 // blocks until that I/O completes -- which is the very hang being escaped.
 // Marking the port closed first stops any further write from starting, and the
 // real close completes whenever the stuck write finally unwinds.
-func (p *devicePort) abandon() {
+func (p *devicePort) Abandon() {
 	if p.closed.Swap(true) {
 		return
 	}
@@ -61,10 +62,11 @@ func (p *devicePort) abandon() {
 }
 
 type Device struct {
-	// lock serializes client operations. A composite operation (such as a
-	// WRAM write through USB EXE) holds it across several transactions so
-	// nothing else is interleaved between them. See lockOp.
-	lock ctxMutex
+	// Device is the Remex side of the device. Its operation lock serializes
+	// client operations: a composite operation (such as a WRAM write through
+	// USB EXE) holds it across several transactions so nothing else is
+	// interleaved between them. See lockOp.
+	*remex.Device
 
 	// port is held by a transaction for as long as it is talking to the
 	// device, including any drain after its caller gave up. It is what makes
@@ -76,6 +78,16 @@ type Device struct {
 	drainErr error
 
 	f *devicePort
+
+	// portName identifies the port, for remembering firmware without Remex.
+	portName string
+}
+
+// newDevice returns the Device for the serial port f, named portName.
+func newDevice(f *devicePort, portName string) *Device {
+	d := &Device{f: f, portName: portName}
+	d.Device = remex.NewDevice(d, remexOptions(portName))
+	return d
 }
 
 func (d *Device) FatalError(cause error) devices.DeviceError {
@@ -127,15 +139,8 @@ func (d *Device) IsClosed() bool {
 }
 
 func (d *Device) Close() (err error) {
+	d.Device.Close()
 	return d.f.Close()
-}
-
-type lockedKeyType int
-
-var lockedKey lockedKeyType
-
-func shouldLock(ctx context.Context) bool {
-	return ctx.Value(lockedKey) == nil
 }
 
 type fxpakproError uint8

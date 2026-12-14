@@ -272,8 +272,8 @@ func putFileWriteSize(t *testing.T, d *Device, ctx context.Context, path string,
 	copy(sb[256:512], []byte(path))
 	binary.BigEndian.PutUint32(sb[252:], uint32(len(payload)))
 
-	d.lock.Lock()
-	defer d.lock.Unlock()
+	lockDev(d)
+	defer unlockDev(d)
 
 	if err := sendSerialChunked(ctx, d.f, 512, sb); err != nil {
 		t.Fatalf("send PUT command: %v", err)
@@ -353,9 +353,9 @@ func TestDevice_putFile_overwrite(t *testing.T) {
 		copy(sb[256:512], []byte(path))
 		binary.BigEndian.PutUint32(sb[252:], largeTestSize)
 
-		d.lock.Lock()
+		lockDev(d)
 		if err := sendSerialChunked(ctx, d.f, 512, sb); err != nil {
-			d.lock.Unlock()
+			unlockDev(d)
 			t.Fatalf("[%d] send PUT command: %v", i, err)
 		}
 
@@ -364,16 +364,16 @@ func TestDevice_putFile_overwrite(t *testing.T) {
 		err := recvSerial(ctx, d.f, sb, 512)
 		latency := time.Since(start)
 		if err != nil {
-			d.lock.Unlock()
+			unlockDev(d)
 			t.Fatalf("[%d] recv PUT response after %v: %v", i, latency, err)
 		}
 		if ec := sb[5]; ec != 0 {
-			d.lock.Unlock()
+			unlockDev(d)
 			t.Fatalf("[%d] PUT response error: %v", i, fxpakproError(ec))
 		}
 
 		sent, err := sendSerialProgress(ctx, d.f, 512, largeTestSize, bytes.NewReader(expected), nil)
-		d.lock.Unlock()
+		unlockDev(d)
 		if err != nil {
 			t.Fatalf("[%d] sendSerialProgress: %v", i, err)
 		}
@@ -412,8 +412,8 @@ func putFileInstrumented(t *testing.T, d *Device, ctx context.Context, path stri
 	copy(sb[256:512], []byte(path))
 	binary.BigEndian.PutUint32(sb[252:], size)
 
-	d.lock.Lock()
-	defer d.lock.Unlock()
+	lockDev(d)
+	defer unlockDev(d)
 
 	if err := sendSerialChunked(ctx, d.f, 512, sb); err != nil {
 		t.Fatalf("send PUT command: %v", err)

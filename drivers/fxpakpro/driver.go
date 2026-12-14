@@ -6,9 +6,11 @@ import (
 	"github.com/alttpo/snes-devices/config"
 	"github.com/alttpo/snes-devices/devices"
 	"github.com/alttpo/snes-devices/protos/sni"
+	"github.com/alttpo/snes-devices/remex"
 	"log"
 	"net/url"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -77,7 +79,29 @@ var driverCapabilities = []sni.DeviceCapability{
 	sni.DeviceCapability_PutFile,
 	sni.DeviceCapability_GetFile,
 	sni.DeviceCapability_BootFile,
+	// with Remex firmware:
+	sni.DeviceCapability_Remex,
+	// with Remex firmware that serves the filesystem opcodes:
+	sni.DeviceCapability_RemexFilesystem,
 }
+
+// without returns caps less those listed.
+func without(caps []sni.DeviceCapability, drop ...sni.DeviceCapability) (c []sni.DeviceCapability) {
+	for _, v := range caps {
+		if !slices.Contains(drop, v) {
+			c = append(c, v)
+		}
+	}
+	return
+}
+
+// legacyCapabilities are driverCapabilities without Remex, for a port whose
+// firmware turned out not to support it.
+var legacyCapabilities = without(driverCapabilities, sni.DeviceCapability_Remex, sni.DeviceCapability_RemexFilesystem)
+
+// remexNoFSCapabilities are driverCapabilities for Remex firmware whose hello
+// says it has no filesystem opcodes.
+var remexNoFSCapabilities = without(driverCapabilities, sni.DeviceCapability_RemexFilesystem)
 
 func (d *Driver) HasCapabilities(capabilities ...sni.DeviceCapability) (bool, error) {
 	return devices.CheckCapabilities(capabilities, driverCapabilities)
@@ -115,11 +139,19 @@ func (d *Driver) Detect() (devs []devices.DeviceDescriptor, err error) {
 		// When more than one fxpakpro is connected only one of the devices gets the SerialNumber="DEMO00000000";
 		// This is likely a bug in serial library.
 		if (port.SerialNumber == "DEMO00000000") || (port.VID == "1209" && port.PID == "5A22") {
+			caps := driverCapabilities
+			if _, legacyOnly := remexUnsupported.Load(port.Name); legacyOnly || !remexEnabled {
+				caps = legacyCapabilities
+			} else if f, ok := remexFeatures.Load(port.Name); ok && f.(uint32)&remex.FeatureFilesystem == 0 {
+				// Until the port has entered Remex its features are unknown,
+				// and the filesystem is assumed.
+				caps = remexNoFSCapabilities
+			}
 			devs = append(devs, devices.DeviceDescriptor{
 				Uri:                 url.URL{Scheme: driverName, Host: ".", Path: port.Name},
 				DisplayName:         fmt.Sprintf("%s (%s:%s)", port.Name, port.VID, port.PID),
 				Kind:                d.Kind(),
-				Capabilities:        driverCapabilities[:],
+				Capabilities:        caps[:],
 				DefaultAddressSpace: defaultAddressSpace,
 				System:              "snes",
 			})
@@ -273,7 +305,7 @@ func (d *Driver) openDevice(uri *url.URL) (device devices.Device, err error) {
 		return
 	}
 
-	dev := &Device{f: &devicePort{Port: f}}
+	dev := newDevice(&devicePort{Port: f}, portName)
 
 	// attempt to init the device:
 	if err = dev.Init(); err != nil {
@@ -358,6 +390,10 @@ func loadTimeoutConfig() {
 		}
 	}
 
+	if config.Get().IsSet("fxpakpro_remex") {
+		remexEnabled = config.Get().GetBool("fxpakpro_remex")
+	}
+	log.Printf("%s: Remex enabled: %v\n", driverName, remexEnabled)
 	log.Printf("%s: read timeout %v, write timeout %v, honor caller deadline %v, chunk delay %v\n",
 		driverName, noDataTimeout, writeTimeout, honorCallerDeadline, chunkDelay)
 }

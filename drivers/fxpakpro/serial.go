@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"github.com/alttpo/snes-devices/devices"
+	"github.com/alttpo/snes-devices/remex"
 	"go.bug.st/serial"
 	"io"
 	"log"
@@ -257,8 +258,8 @@ func abandonPort(w io.Writer) {
 	// devicePort marks itself unusable straight away and closes in the
 	// background, because a synchronous close would block behind the very write
 	// we just gave up on.
-	if a, ok := w.(interface{ abandon() }); ok {
-		a.abandon()
+	if a, ok := w.(remex.Abandoner); ok {
+		a.Abandon()
 		return
 	}
 	// anything else (test doubles): close off the critical path

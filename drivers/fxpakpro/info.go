@@ -42,6 +42,11 @@ type infoResult struct {
 }
 
 func (d *Device) info(ctx context.Context) (version, device, rom string, err error) {
+	if ri, ok, rerr := d.Device.TryInfo(ctx); rerr != nil {
+		return "", "", "", rerr
+	} else if ok {
+		return ri.Version, ri.Name, ri.ROM, nil
+	}
 	ctx, unlock, err := d.lockOp(ctx, "info")
 	if err != nil {
 		return

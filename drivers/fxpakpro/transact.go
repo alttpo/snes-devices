@@ -87,17 +87,13 @@ func (m *ctxMutex) Unlock() {
 	}
 }
 
-// lockOp takes d.lock for the duration of a client operation, unless ctx shows
-// the caller already holds it (a composite operation issuing several
-// transactions). The returned context marks the lock as held.
+// lockOp takes the device for the duration of a client operation, unless ctx
+// shows the caller already holds it (a composite operation issuing several
+// transactions). The returned context marks the lock as held. When the
+// operation ends a Remex session that had watches or an auto-save override,
+// releasing the lock re-enters Remex so they carry on.
 func (d *Device) lockOp(ctx context.Context, op string) (context.Context, func(), error) {
-	if !shouldLock(ctx) {
-		return ctx, func() {}, nil
-	}
-	if err := d.lock.LockContext(ctx); err != nil {
-		return ctx, nil, d.callerGaveUp(op, "while waiting for the device", err)
-	}
-	return context.WithValue(ctx, lockedKey, &struct{}{}), d.lock.Unlock, nil
+	return d.Device.LockOp(ctx, op)
 }
 
 // callerGaveUp builds the error returned to a caller whose context ended. It is
@@ -194,8 +190,13 @@ func (t *txn) progress(report devices.ProgressReportFunc) devices.ProgressReport
 // results rather than write them into caller-owned memory; anything it must
 // hand over while still running (streamed file data, progress) goes through t.
 //
-// The caller must hold d.lock (see lockOp).
+// The caller must hold the operation lock (see lockOp).
 func transact[T any](d *Device, ctx context.Context, op string, fn func(ctx context.Context, t *txn) (T, error)) (res T, err error) {
+	// Legacy commands cannot be sent during a Remex session; end it first.
+	if err = d.Device.Leave(); err != nil {
+		return
+	}
+
 	if err = d.port.LockContext(ctx); err != nil {
 		err = d.callerGaveUp(op, "while waiting for an earlier abandoned command to finish", err)
 		return

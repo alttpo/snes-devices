@@ -10,7 +10,9 @@ SNES device drivers shared by [SNI](https://github.com/alttpo/sni) and [o2](http
 | `mapping` | ROM memory mapping detection and address translation between address spaces |
 | `config` | The `Config` interface drivers read settings through |
 | `protos/sni` | Generated Go code for SNI's gRPC API (`sni.proto`) |
-| `drivers/fxpakpro` | FX Pak Pro / SD2SNES over USB serial |
+| `remex` | Client for the Remex protocol and the Remex device logic the `fxpakpro` and `remex` drivers share; `remex/remexsim` simulates a Remex emulator on TCP for tests |
+| `drivers/fxpakpro` | FX Pak Pro / SD2SNES over USB serial, using Remex when the firmware has it |
+| `drivers/remex` | Emulators with built-in Remex support, such as snes9x-remex, over TCP (`remex://host:port`) |
 | `drivers/retroarch` | RetroArch network commands (registered as `ra`) |
 | `drivers/emunwa` | Emulators implementing the Emulator Network Access protocol |
 | `drivers/luabridge` | Emulators running SNI's Lua bridge script |
@@ -40,6 +42,10 @@ maps them to its own sources (for example SNI reads `SNI_*` environment variable
 | `fxpakpro_disable` | fxpakpro | do not register |
 | `fxpakpro_read_timeout`, `fxpakpro_write_timeout` | fxpakpro | I/O timeouts (durations) |
 | `fxpakpro_honor_caller_deadline`, `fxpakpro_chunk_delay` | fxpakpro | see `drivers/fxpakpro/driver.go` |
+| `fxpakpro_remex` | fxpakpro | use Remex when the firmware supports it (default true) |
+| `remex_disable` | remex | do not register |
+| `remex_hosts` | remex | comma-separated `host:port` list to probe (default `127.0.0.1:24940`; empty for none) |
+| `remex_read_timeout`, `remex_write_timeout`, `remex_honor_caller_deadline` | remex | as the `fxpakpro_` settings |
 | `retroarch_disable` | retroarch | do not register |
 | `retroarch_hosts` | retroarch | comma-separated `host:port` list to probe |
 | `retroarch_detect_log` | retroarch | log detection attempts |
