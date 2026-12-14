@@ -194,8 +194,12 @@ func (d *Device) MultiWriteMemory(
 			)
 		}
 
-		codeBytes := code[:a.Len()]
-		codeRegions := splitRegions(0x2C00, len(codeBytes), 255, nil)
+		// The exec hook runs the routine at $2C00 in the next NMI once its
+		// first byte is nonzero, and the device writes regions in order: the
+		// rest of the routine goes first, and its first byte last, so that the
+		// hook cannot run a routine still being written.
+		codeBytes := append(append([]byte(nil), code[1:a.Len()]...), code[0])
+		codeRegions := append(splitRegions(0x2C01, len(codeBytes)-1, 255, nil), region{addr: 0x2C00, size: 1})
 		if actual, expected := len(codeRegions), 8; actual > expected {
 			return nil, fmt.Errorf(
 				"fxpakpro: too many VPUT chunks to write WRAM data with; %d > %d",
