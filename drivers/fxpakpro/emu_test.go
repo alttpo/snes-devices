@@ -11,7 +11,9 @@ import (
 	"context"
 	"fmt"
 	"hash/crc32"
+	"net/url"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -30,6 +32,45 @@ func TestEmu(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d.Close()
+	runDeviceSuite(t, d, 0xF51F00, 0xF5001A)
+}
+
+// TestHW runs the same suite against a real FXPAK Pro over USB serial:
+// skipped unless FXPAK_HW is set (1 for the first detected device, or a
+// port path). The console must run a game with a frame counter in WRAM;
+// FXPAK_HW_COUNTER (default $F5001A, ALTTP's) and FXPAK_HW_SCRATCH (default
+// $F67F00, ALTTP $7F7F00) override the addresses. The scratch bytes are restored after.
+func TestHW(t *testing.T) {
+	hw := os.Getenv("FXPAK_HW")
+	if hw == "" {
+		t.Skip("FXPAK_HW is not set")
+	}
+	var d *Device
+	if hw == "1" {
+		d = openExactDevice(t)
+	} else {
+		gendev, err := driver.openDevice(&url.URL{Scheme: driverName, Path: hw})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d = gendev.(*Device)
+	}
+	defer d.Close()
+	envAddr := func(name string, def uint32) uint32 {
+		if v := os.Getenv(name); v != "" {
+			n, err := strconv.ParseUint(v, 0, 32)
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			return uint32(n)
+		}
+		return def
+	}
+	runDeviceSuite(t, d, envAddr("FXPAK_HW_SCRATCH", 0xF67F00), envAddr("FXPAK_HW_COUNTER", 0xF5001A))
+}
+
+func runDeviceSuite(t *testing.T, d *Device, scratch, counter uint32) {
+	var err error
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -37,12 +78,23 @@ func TestEmu(t *testing.T) {
 		t.Fatalf("ext %+v", d.ext)
 	}
 
-	// memory: WRAM through VGET/VPUT
+	// memory: WRAM through VGET/VPUT, restoring the scratch bytes afterwards
 	want := []byte("emu-test")
-	if _, err = d.MultiWriteMemory(ctx, devices.MemoryWriteRequest{RequestAddress: fx(0xF51F00), Data: want}); err != nil {
+	orig, err := d.MultiReadMemory(ctx, devices.MemoryReadRequest{RequestAddress: fx(scratch), Size: len(want)})
+	if err != nil {
 		t.Fatal(err)
 	}
-	rsp, err := d.MultiReadMemory(ctx, devices.MemoryReadRequest{RequestAddress: fx(0xF51F00), Size: len(want)},
+	defer func() {
+		if _, err := d.MultiWriteMemory(context.Background(), devices.MemoryWriteRequest{RequestAddress: fx(scratch), Data: orig[0].Data}); err != nil {
+			t.Errorf("restore scratch: %v", err)
+		}
+	}()
+	start := time.Now()
+	if _, err = d.MultiWriteMemory(ctx, devices.MemoryWriteRequest{RequestAddress: fx(scratch), Data: want}); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("WRAM write (exec hook) %v", time.Since(start))
+	rsp, err := d.MultiReadMemory(ctx, devices.MemoryReadRequest{RequestAddress: fx(scratch), Size: len(want)},
 		devices.MemoryReadRequest{RequestAddress: fx(0x007FC0), Size: 21})
 	if err != nil || !bytes.Equal(rsp[0].Data, want) {
 		t.Fatalf("%v %q", err, rsp[0].Data)
@@ -58,7 +110,7 @@ func TestEmu(t *testing.T) {
 	for i := range data {
 		data[i] = byte(i*13 + i>>8)
 	}
-	start := time.Now()
+	start = time.Now()
 	res, err := d.WriteFile(ctx, devices.WriteFileRequest{Path: dir + "/a.bin", Size: uint32(len(data)), Truncate: true, Atomic: true, Verify: true},
 		bytes.NewReader(data), nil)
 	if err != nil || !res.Verified || res.CRC32 != crc32.ChecksumIEEE(data) {
@@ -118,8 +170,11 @@ func TestEmu(t *testing.T) {
 	if err = d.SyncSRAM(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if en, over, err := d.SetSRAMAutoSave(ctx, sni.SRAMAutoSaveMode_SRAMAutoSaveFollowConfig); err != nil || !en || over {
+	// following the config, auto-save is whatever the card's config.yml says
+	if en, over, err := d.SetSRAMAutoSave(ctx, sni.SRAMAutoSaveMode_SRAMAutoSaveFollowConfig); err != nil || over {
 		t.Fatalf("auto-save default: %v %v %v", en, over, err)
+	} else {
+		t.Logf("auto-save per config: %v", en)
 	}
 
 	// watches: every frame, and every 4th, with reads during them
@@ -128,7 +183,6 @@ func TestEmu(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("%+v", wi)
-	const counter = 0xF5001A
 	a := startWatch(t, d, devices.MemoryWatch{Counter: fx(counter), Reads: []devices.MemoryReadRequest{
 		{RequestAddress: fx(0xF50000), Size: 2048}, {RequestAddress: fx(counter), Size: 1},
 	}})
@@ -147,7 +201,7 @@ func TestEmu(t *testing.T) {
 			t.Fatalf("event %+v", e.Responses[1])
 		}
 		if i%30 == 0 {
-			if _, err = d.MultiReadMemory(ctx, devices.MemoryReadRequest{RequestAddress: fx(0xF51F00), Size: 8}); err != nil {
+			if _, err = d.MultiReadMemory(ctx, devices.MemoryReadRequest{RequestAddress: fx(scratch), Size: 8}); err != nil {
 				t.Fatal(err)
 			}
 		}
