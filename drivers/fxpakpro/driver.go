@@ -331,6 +331,32 @@ func (d *Driver) Device(uri *url.URL) devices.AutoCloseableDevice {
 
 var debugLog *log.Logger
 
+// tracef logs one line of the command and record stream while debugging (the
+// "debug" setting): which commands went out and what came back, so a stream
+// that falls out of step can be traced to the exchange that caused it.
+//
+// The "fxpakpro_trace" setting turns on only this trace, without the debug
+// setting's hex dump of every read, which slows the host enough to hide
+// timing-dependent faults.
+func tracef(format string, args ...any) {
+	if traceLog != nil {
+		traceLog.Printf("trace: "+format, args...)
+	}
+}
+
+var traceLog *log.Logger
+
+func regionsString(regions []region) string {
+	var b strings.Builder
+	for i, r := range regions {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		fmt.Fprintf(&b, "$%06X+%d", r.addr, r.size)
+	}
+	return b.String()
+}
+
 func DriverInit() {
 	if config.Get().GetBool("fxpakpro_disable") {
 		log.Printf("Disabling fxpakpro snes driver\n")
@@ -345,6 +371,10 @@ func DriverInit() {
 			"fxpakpro: ",
 			defaultLogger.Flags()|log.Lmsgprefix,
 		)
+	}
+
+	if debugLog != nil || config.Get().GetBool("fxpakpro_trace") {
+		traceLog = log.New(log.Default().Writer(), "fxpakpro: ", log.Default().Flags()|log.Lmsgprefix)
 	}
 
 	loadTimeoutConfig()

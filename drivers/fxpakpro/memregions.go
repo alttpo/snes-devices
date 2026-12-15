@@ -165,6 +165,7 @@ func (d *Device) vgetIO(ctx context.Context, sp space, regions []region) ([]byte
 		putRegion(sb[32+4*i:], r)
 		total += r.size
 	}
+	tracef("VGET space %d, %d bytes: %s\n", sp, total, regionsString(regions))
 	if err := sendSerial(ctx, d.f, sb); err != nil {
 		return nil, d.FatalError(err)
 	}
@@ -193,6 +194,7 @@ func (d *Device) vputIO(ctx context.Context, sp space, regions []region, data []
 		}
 		putRegion(sb[32+4*i:], r)
 	}
+	tracef("VPUT space %d, %d bytes: %s\n", sp, len(data), regionsString(regions))
 	whole := make([]byte, (len(data)+63)&^63)
 	copy(whole, data)
 	if err := sendSerial(ctx, d.f, sb); err != nil {

@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
 	"sync/atomic"
 	"time"
 
@@ -80,6 +81,9 @@ type session struct {
 	err  error         // why the reader stopped, nil after a $02 record; read after done
 }
 
+// debugEvents also traces each event record (60 or more a second).
+var debugEvents = os.Getenv("FXPAK_TRACE_EVENTS") != ""
+
 // errSessionLost is the cause when the session ends without a $02 record.
 var errSessionLost = errors.New("watch session lost")
 
@@ -111,6 +115,10 @@ func (d *Device) openSession(ctx context.Context, layout *watchLayout) (*session
 		}
 	}
 
+	tracef("$15: %d watchers, %d regions, %d stream bytes\n", len(layout.groups), n, len(stream))
+	for i, g := range layout.groups {
+		tracef("$15: watcher %d: counter $%06X k=%d n=%d total %d: %s\n", i, g.key.counter, g.key.bits, g.key.phase, g.total, regionsString(g.regions))
+	}
 	cmd := make([]byte, 512)
 	copy(cmd, stream)
 	if err := sendSerial(ctx, d.f, cmd); err != nil {
@@ -203,6 +211,7 @@ func (s *session) read() error {
 		case 'U':
 			return errors.New("got a response block inside the session")
 		default:
+			tracef("unknown record header % x\n", hdr)
 			return fmt.Errorf("unknown record tag $%02x", rec.tag)
 		}
 		if size > 0 {
@@ -212,6 +221,9 @@ func (s *session) read() error {
 			}
 		}
 
+		if traceLog != nil && (rec.tag != recEvent || debugEvents) {
+			tracef("record $%02x %02x %02x %02x, %d data bytes\n", rec.tag, rec.a, rec.b, rec.c, len(rec.data))
+		}
 		if rec.tag == recEvent {
 			s.d.watch.dispatch(layout, int(rec.a), rec.b, rec.c, rec.data)
 			continue
@@ -265,6 +277,7 @@ func (s *session) fail(err error) {
 // transaction.
 func (s *session) end(ctx context.Context) error {
 	const op = "watch end"
+	tracef("$18\n")
 	cmd := make([]byte, 64)
 	copy(cmd, "USBA")
 	cmd[4] = byte(OpWATCH_END)
@@ -324,6 +337,7 @@ func (s *session) get(ctx context.Context, sp space, regions []region) ([]byte, 
 	}
 	cmd, _ := memCommand(OpWATCH_GET, sp, regions, nil)
 	s.expectGet = total
+	tracef("$16 space %d, %d bytes: %s\n", sp, total, regionsString(regions))
 	if err := sendSerial(ctx, s.d.f, cmd); err != nil {
 		err = s.d.FatalError(err)
 		s.fail(err)
@@ -345,6 +359,7 @@ func (s *session) get(ctx context.Context, sp space, regions []region) ([]byte, 
 func (s *session) put(ctx context.Context, sp space, regions []region, data []byte) error {
 	const op = "watch put"
 	cmd, rest := memCommand(OpWATCH_PUT, sp, regions, data)
+	tracef("$17 space %d, %d bytes (%d past the command): %s\n", sp, len(data), len(rest), regionsString(regions))
 	if err := sendSerial(ctx, s.d.f, cmd); err != nil {
 		err = s.d.FatalError(err)
 		s.fail(err)

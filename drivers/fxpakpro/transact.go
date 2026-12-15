@@ -255,8 +255,10 @@ func transactRaw[T any](d *Device, ctx context.Context, op string, fn func(ctx c
 	}
 	t := &txn{}
 	done := make(chan result, 1)
+	tracef("%s: begin (session open: %v)\n", op, d.sess != nil)
 	go func() {
 		v, ferr := fn(context.WithoutCancel(ctx), t)
+		tracef("%s: end: %v (session open: %v)\n", op, ferr, d.sess != nil)
 
 		t.mu.Lock()
 		abandoned := t.abandoned
@@ -301,6 +303,7 @@ func transactRaw[T any](d *Device, ctx context.Context, op string, fn func(ctx c
 		}
 		t.abandoned = true
 		t.mu.Unlock()
+		tracef("%s: caller gave up: %v\n", op, ctx.Err())
 
 		if debugLog != nil {
 			debugLog.Printf("%s: caller gave up (%v); draining the command in the background\n", op, ctx.Err())

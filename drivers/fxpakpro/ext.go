@@ -183,6 +183,7 @@ func (d *Device) recvResponse(ctx context.Context, op string, rsp []byte) ([]byt
 		return nil, d.FatalError(fmt.Errorf("%s: %w", op, err))
 	}
 	if string(rsp[0:4]) != "USBA" {
+		tracef("%s: bad response block: % x\n", op, rsp[:512])
 		return nil, d.FatalError(fmt.Errorf("%s: response block does not start with USBA: % x", op, rsp[:8]))
 	}
 	if rsp[4] != byte(OpRESPONSE) {
