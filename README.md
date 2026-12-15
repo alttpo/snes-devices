@@ -11,6 +11,7 @@ SNES device drivers shared by [SNI](https://github.com/alttpo/sni) and [o2](http
 | `config` | The `Config` interface drivers read settings through |
 | `protos/sni` | Generated Go code for SNI's gRPC API (`sni.proto`) |
 | `drivers/fxpakpro` | FX Pak Pro / SD2SNES over USB serial |
+| `drivers/fxpaklink` | FX Pak Pro / SD2SNES over Wi-Fi, through a [sd2snes+ Link](https://sd2snes.ludufre.com/link/) (usb2snes websocket protocol) |
 | `drivers/retroarch` | RetroArch network commands (registered as `ra`) |
 | `drivers/emunwa` | Emulators implementing the Emulator Network Access protocol |
 | `drivers/luabridge` | Emulators running SNI's Lua bridge script |
@@ -40,6 +41,9 @@ maps them to its own sources (for example SNI reads `SNI_*` environment variable
 | `fxpakpro_disable` | fxpakpro | do not register |
 | `fxpakpro_read_timeout`, `fxpakpro_write_timeout` | fxpakpro | I/O timeouts (durations) |
 | `fxpakpro_honor_caller_deadline`, `fxpakpro_chunk_delay` | fxpakpro | see `drivers/fxpakpro/driver.go` |
+| `fxpaklink_disable` | fxpaklink | do not register |
+| `fxpaklink_hosts` | fxpaklink | comma-separated `host[:port]` list of Links to probe (default `sd2snes.local:23074`) |
+| `fxpaklink_verify_files` | fxpaklink | read each file sent to the card back and compare it (default true) |
 | `retroarch_disable` | retroarch | do not register |
 | `retroarch_hosts` | retroarch | comma-separated `host:port` list to probe |
 | `retroarch_detect_log` | retroarch | log detection attempts |
