@@ -37,12 +37,24 @@ func NewDeviceDriverContainer(opener DeviceOpener) DeviceContainer {
 func (b *deviceContainer) GetOrOpenDevice(deviceKey string, uri *url.URL) (device Device, err error) {
 	var ok bool
 	device, ok = b.GetDevice(deviceKey)
-	if !ok {
-		device, err = b.OpenDevice(deviceKey, uri)
-		if err != nil {
-			return
-		}
+	if ok {
+		return
 	}
+
+	b.devicesRw.Lock()
+	defer b.devicesRw.Unlock()
+	// Another caller may have opened it while this one waited for the lock:
+	// opening it a second time would find the port busy, and the second
+	// device would replace the first in the map.
+	if device, ok = b.devicesMap[deviceKey]; ok {
+		return
+	}
+	device, err = b.opener(uri)
+	if err != nil {
+		b.deleteUnderLock(deviceKey)
+		return
+	}
+	b.devicesMap[deviceKey] = device
 	return
 }
 
