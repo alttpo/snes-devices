@@ -4337,7 +4337,7 @@ type WriteFileRequest struct {
 	// uri, path, offset, size, truncate, atomic and verify are read from the first request only
 	Uri  string `protobuf:"bytes,1,opt,name=uri,proto3" json:"uri,omitempty"`
 	Path string `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
-	// where in the file to write; not past its end. A missing file is created.
+	// where in the file to write: at most its current size (equal to it appends). A missing file is created.
 	Offset uint32 `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
 	// how many bytes the requests' data will add up to
 	Size uint32 `protobuf:"varint,4,opt,name=size,proto3" json:"size,omitempty"`
