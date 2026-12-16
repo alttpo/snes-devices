@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/alttpo/snes-devices/devices"
+	"github.com/alttpo/snes-devices/protos/sni"
 	"google.golang.org/grpc/codes"
 )
 
@@ -33,9 +34,23 @@ const (
 	extCapBreak                         // BREAK resets command state
 )
 
-// extCapsFilesystemExt is what the FilesystemExt capability needs.
-const extCapsFilesystemExt = extCapCRC | extCapCRCLength | extCapFileOff | extCapFileLen |
-	extCapMove | extCapStat | extCapStatVolume | extCapTruncate | extCapSetInfo
+// extCapsFor is the ext_caps bits each capability that depends on the
+// extensions needs.
+var extCapsFor = map[sni.DeviceCapability]uint64{
+	sni.DeviceCapability_WatchMemory:       extCapWatch,
+	sni.DeviceCapability_SRAMControl:       extCapSRAM,
+	sni.DeviceCapability_StatFile:          extCapStat,
+	sni.DeviceCapability_StatFileFreeSpace: extCapStat | extCapStatVolume,
+	sni.DeviceCapability_MoveFile:          extCapMove,
+	sni.DeviceCapability_SetFileInfo:       extCapSetInfo,
+	sni.DeviceCapability_TruncateFile:      extCapTruncate,
+	sni.DeviceCapability_FileCRC32:         extCapCRC,
+	sni.DeviceCapability_FileCRC32Length:   extCapCRC | extCapCRCLength,
+	sni.DeviceCapability_FileCRC32Key:      extCapCRC | extCapCRCKey,
+	sni.DeviceCapability_ReadFile:          extCapFileOff,
+	sni.DeviceCapability_ReadFileLength:    extCapFileOff | extCapFileLen,
+	sni.DeviceCapability_WriteFile:         extCapFileOff,
+}
 
 // extInfo is what the firmware's INFO+EXT reply says about the extensions.
 // The zero value is firmware without them.

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"slices"
 	"sync"
@@ -47,6 +48,27 @@ func wantCode(t *testing.T, err error, code codes.Code) {
 	}
 	if devices.IsFatal(err) {
 		t.Fatalf("error is fatal: %v", err)
+	}
+}
+
+// extCapsFiles is every filesystem bit this firmware has.
+const extCapsFiles = extCapCRC | extCapCRCLength | extCapFileOff | extCapFileLen |
+	extCapMove | extCapStat | extCapStatVolume | extCapTruncate | extCapSetInfo
+
+// crcOne is FileCRC32 of one file's range; a status other than OK is an
+// error with code NotFound or OutOfRange.
+func crcOne(ctx context.Context, d *Device, p string, offset, length uint32) (devices.FileCRC32Result, error) {
+	res, err := d.FileCRC32(ctx, sni.FileCRC32Mode_FileCRC32ModeFile, []devices.FileCRC32File{{Path: p, Offset: offset, Length: length}})
+	if err != nil {
+		return devices.FileCRC32Result{}, err
+	}
+	switch res[0].Status {
+	case sni.FileCRC32Status_FileCRC32StatusOK:
+		return res[0], nil
+	case sni.FileCRC32Status_FileCRC32StatusNotFound:
+		return res[0], devices.WithCode(codes.NotFound, fmt.Errorf("%s: %v", p, res[0].Status))
+	default:
+		return res[0], devices.WithCode(codes.OutOfRange, fmt.Errorf("%s: %v", p, res[0].Status))
 	}
 }
 
@@ -189,17 +211,20 @@ func TestExt_partialCaps(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// CRC to the end of the file needs no length
-	crc, n, err := d.FileCRC32(ctx, "/a.bin", 0, 0)
-	if err != nil || n != uint32(len(data)) || crc != crc32.ChecksumIEEE(data) {
-		t.Fatalf("whole: %08x %d %v", crc, n, err)
+	// CRC to the end of the file needs no length; key mode is not there
+	r, err := crcOne(ctx, d, "/a.bin", 0, 0)
+	if err != nil || r.Length != uint32(len(data)) || r.CRC32 != crc32.ChecksumIEEE(data) {
+		t.Fatalf("whole: %+v %v", r, err)
 	}
-	crc, n, err = d.FileCRC32(ctx, "/a.bin", 100, 0)
-	if err != nil || n != uint32(len(data)-100) || crc != crc32.ChecksumIEEE(data[100:]) {
-		t.Fatalf("tail: %08x %d %v", crc, n, err)
+	r, err = crcOne(ctx, d, "/a.bin", 100, 0)
+	if err != nil || r.Length != uint32(len(data)-100) || r.CRC32 != crc32.ChecksumIEEE(data[100:]) {
+		t.Fatalf("tail: %+v %v", r, err)
 	}
-	_, _, err = d.FileCRC32(ctx, "/a.bin", 0, 10)
+	_, err = crcOne(ctx, d, "/a.bin", 0, 10)
 	wantCode(t, err, codes.Unimplemented)
+	_, err = d.FileCRC32(ctx, sni.FileCRC32Mode_FileCRC32ModeKey, []devices.FileCRC32File{{Path: "/a.bin"}})
+	wantCode(t, err, codes.Unimplemented)
+	var n uint32
 
 	// GET+EXT from an offset to the end; a length needs FILELEN
 	var buf bytes.Buffer
@@ -233,10 +258,19 @@ func TestExt_partialCaps(t *testing.T) {
 	wantCode(t, d.TruncateFile(ctx, "/a.bin", 0), codes.Unimplemented)
 	_, err = d.WatchInfo(ctx)
 	wantCode(t, err, codes.Unimplemented)
-	for _, c := range capabilitiesFor(d.ext, true) {
-		switch c {
-		case sni.DeviceCapability_WatchMemory, sni.DeviceCapability_SRAMControl, sni.DeviceCapability_FilesystemExt:
-			t.Fatalf("CRC-only firmware gets %v", c)
+	caps := capabilitiesFor(d.ext, true)
+	for _, c := range []sni.DeviceCapability{sni.DeviceCapability_FileCRC32, sni.DeviceCapability_ReadFile, sni.DeviceCapability_WriteFile} {
+		if ok, _ := devices.CheckCapabilities([]sni.DeviceCapability{c}, caps); !ok {
+			t.Fatalf("CRC+FILEOFF firmware lacks %v", c)
+		}
+	}
+	for _, c := range caps {
+		if _, ok := extCapsFor[c]; ok {
+			switch c {
+			case sni.DeviceCapability_FileCRC32, sni.DeviceCapability_ReadFile, sni.DeviceCapability_WriteFile:
+			default:
+				t.Fatalf("CRC+FILEOFF firmware gets %v", c)
+			}
 		}
 	}
 }
@@ -250,10 +284,17 @@ func TestExt_info(t *testing.T) {
 	if err != nil || wi.MaxWatchers != 16 || wi.MaxRegions != 256 || wi.FrameBudget == 0 {
 		t.Fatalf("%+v %v", wi, err)
 	}
-	caps := capabilitiesFor(extInfo{}, true)
-	for _, c := range caps {
-		if c == sni.DeviceCapability_WatchMemory || c == sni.DeviceCapability_FilesystemExt {
+	for _, c := range capabilitiesFor(extInfo{}, true) {
+		if _, ok := extCapsFor[c]; ok {
 			t.Fatalf("legacy firmware gets %v", c)
+		}
+	}
+	// this firmware has all of them but key mode
+	caps := capabilitiesFor(d.ext, true)
+	for c := range extCapsFor {
+		ok, _ := devices.CheckCapabilities([]sni.DeviceCapability{c}, caps)
+		if ok != (c != sni.DeviceCapability_FileCRC32Key) {
+			t.Fatalf("%v: %v", c, ok)
 		}
 	}
 }
@@ -331,24 +372,29 @@ func TestExt_files(t *testing.T) {
 	wantCode(t, err, codes.OutOfRange)
 
 	// CRC across several requests
-	crc, n, err := d.FileCRC32(ctx, "/roms/game.sfc", 0, 0)
-	if err != nil || n != uint32(len(data)) || crc != crc32.ChecksumIEEE(data) {
-		t.Fatalf("crc %08x n %d %v", crc, n, err)
+	r, err := crcOne(ctx, d, "/roms/game.sfc", 0, 0)
+	if err != nil || r.Length != uint32(len(data)) || r.Size != uint32(len(data)) || r.CRC32 != crc32.ChecksumIEEE(data) {
+		t.Fatalf("crc %+v %v", r, err)
 	}
-	crc, _, err = d.FileCRC32(ctx, "/roms/game.sfc", 70000, 100)
-	if err != nil || crc != crc32.ChecksumIEEE(data[70000:70100]) {
-		t.Fatalf("crc %08x %v", crc, err)
+	r, err = crcOne(ctx, d, "/roms/game.sfc", 70000, 100)
+	if err != nil || r.Offset != 70000 || r.Length != 100 || r.CRC32 != crc32.ChecksumIEEE(data[70000:70100]) {
+		t.Fatalf("crc %+v %v", r, err)
 	}
 	// a mid-file range longer than one command's budget, and to the end from an offset
-	crc, _, err = d.FileCRC32(ctx, "/roms/game.sfc", 1000, 150_000)
-	if err != nil || crc != crc32.ChecksumIEEE(data[1000:151000]) {
-		t.Fatalf("crc %08x %v", crc, err)
+	r, err = crcOne(ctx, d, "/roms/game.sfc", 1000, 150_000)
+	if err != nil || r.CRC32 != crc32.ChecksumIEEE(data[1000:151000]) {
+		t.Fatalf("crc %+v %v", r, err)
 	}
-	crc, n, err = d.FileCRC32(ctx, "/roms/game.sfc", 3, 0)
-	if err != nil || n != uint32(len(data))-3 || crc != crc32.ChecksumIEEE(data[3:]) {
-		t.Fatalf("crc %08x n %d %v", crc, n, err)
+	r, err = crcOne(ctx, d, "/roms/game.sfc", 3, 0)
+	if err != nil || r.Length != uint32(len(data))-3 || r.CRC32 != crc32.ChecksumIEEE(data[3:]) {
+		t.Fatalf("crc %+v %v", r, err)
 	}
-	_, _, err = d.FileCRC32(ctx, "/roms/game.sfc", 199_999, 2)
+	// a range past the end stops there; an offset past it is a read error
+	r, err = crcOne(ctx, d, "/roms/game.sfc", 199_999, 2)
+	if err != nil || r.Length != 1 || r.CRC32 != crc32.ChecksumIEEE(data[199_999:]) {
+		t.Fatalf("crc %+v %v", r, err)
+	}
+	_, err = crcOne(ctx, d, "/roms/game.sfc", 200_001, 0)
 	wantCode(t, err, codes.OutOfRange)
 
 	// resume: append at the end, then a bad offset
@@ -798,7 +844,7 @@ func TestExt_tcpDriver(t *testing.T) {
 	if err != nil || len(devs) != 1 || devs[0].Uri.Host != sim.Addr() {
 		t.Fatalf("%+v %v", devs, err)
 	}
-	if ok, _ := devices.CheckCapabilities([]sni.DeviceCapability{sni.DeviceCapability_WatchMemory, sni.DeviceCapability_FilesystemExt}, devs[0].Capabilities); !ok {
+	if ok, _ := devices.CheckCapabilities([]sni.DeviceCapability{sni.DeviceCapability_WatchMemory, sni.DeviceCapability_StatFile, sni.DeviceCapability_WriteFile}, devs[0].Capabilities); !ok {
 		t.Fatalf("caps %v", devs[0].Capabilities)
 	}
 

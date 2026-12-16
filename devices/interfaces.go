@@ -167,7 +167,9 @@ type DeviceSRAM interface {
 }
 
 // DeviceFilesystemExt is implemented by devices with the extended file
-// operations (DeviceCapability FilesystemExt).
+// operations. A device may have only some of them: each needs its own
+// DeviceCapability (StatFile, MoveFile, FileCRC32 and so on; see sni.proto),
+// and fails with Unimplemented without it.
 //
 // Errors carry gRPC codes: NotFound for a missing file or folder,
 // AlreadyExists, FailedPrecondition for a read-only entry or a device that
@@ -189,10 +191,11 @@ type DeviceFilesystemExt interface {
 	// TruncateFile shortens a file to size bytes.
 	TruncateFile(ctx context.Context, path string, size uint32) error
 
-	// FileCRC32 computes, on the device, the CRC-32 (as zlib's crc32) of
-	// length bytes of a file from offset; length 0 means to the end. It
-	// returns the CRC and the number of bytes it covers.
-	FileCRC32(ctx context.Context, path string, offset, length uint32) (crc uint32, n uint32, err error)
+	// FileCRC32 computes, on the device, the sizes and CRC-32s (as zlib's
+	// crc32) of files, or with sni.FileCRC32Mode_FileCRC32ModeKey their quick
+	// keys. It returns one result per file, in order; a file that cannot be
+	// hashed gets a status in its result, not an error.
+	FileCRC32(ctx context.Context, mode sni.FileCRC32Mode, files []FileCRC32File) ([]FileCRC32Result, error)
 
 	// ReadFile writes length bytes of a file, from offset, to w; length 0
 	// means to the end of the file. sizeReceived, if not nil, gets the number
@@ -224,6 +227,29 @@ type FileStat struct {
 }
 
 func (s FileStat) IsDir() bool { return s.Attr&0x10 != 0 }
+
+// FileCRC32File is a file for DeviceFilesystemExt.FileCRC32: Length bytes
+// at most from Offset, 0 meaning to the end of the file. A range that runs
+// past the end stops there. Key mode needs Offset and Length 0.
+type FileCRC32File struct {
+	Path   string
+	Offset uint32
+	Length uint32
+}
+
+// FileCRC32Result is one file's result of DeviceFilesystemExt.FileCRC32.
+// The fields after Status are set only with sni.FileCRC32Status_FileCRC32StatusOK.
+type FileCRC32Result struct {
+	Status sni.FileCRC32Status
+	// Size is the file's size; in key mode its body's.
+	Size uint32
+	// Offset and Length are the bytes hashed (file mode).
+	Offset uint32
+	Length uint32
+	CRC32  uint32
+	// Header is the header key mode left out of the body.
+	Header sni.FileCRC32Header
+}
 
 type SetFileInfo struct {
 	SetTime bool

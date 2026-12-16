@@ -1469,21 +1469,30 @@ var DeviceSRAM_ServiceDesc = grpc.ServiceDesc{
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type DeviceFilesystemExtClient interface {
-	// Describe a file or folder, and with freeSpace also the card's size and free space (which can take
-	// several seconds the first time after the card is mounted).
+	// Describe a file or folder (capability StatFile), and with freeSpace also the card's size and free
+	// space (capability StatFileFreeSpace; this can take several seconds the first time after the card
+	// is mounted).
 	StatFile(ctx context.Context, in *StatFileRequest, opts ...grpc.CallOption) (*StatFileResponse, error)
 	// Move or rename a file or folder; the destination may be in another folder, which must exist.
+	// Capability MoveFile.
 	MoveFile(ctx context.Context, in *MoveFileRequest, opts ...grpc.CallOption) (*MoveFileResponse, error)
-	// Set a file's or folder's modification time and attributes.
+	// Set a file's or folder's modification time and attributes. Capability SetFileInfo.
 	SetFileInfo(ctx context.Context, in *SetFileInfoRequest, opts ...grpc.CallOption) (*SetFileInfoResponse, error)
-	// Shorten a file.
+	// Shorten a file. Capability TruncateFile.
 	TruncateFile(ctx context.Context, in *TruncateFileRequest, opts ...grpc.CallOption) (*TruncateFileResponse, error)
-	// Compute on the device the CRC-32 (as zlib's crc32) of a file, or of a range of it.
+	// Compute on the device the sizes and CRC-32s (as zlib's crc32) of files, or of ranges of them, so
+	// that a client can tell which files the card already has, or check an upload, without reading them
+	// back. Capability FileCRC32; a file with a non-zero length also needs FileCRC32Length, and mode
+	// FileCRC32ModeKey needs FileCRC32Key. A file that cannot be hashed gets a status in its result;
+	// the call itself fails only for bad arguments or a device problem.
 	FileCRC32(ctx context.Context, in *FileCRC32Request, opts ...grpc.CallOption) (*FileCRC32Response, error)
-	// Read a file, or a range of it, streamed: the first response carries the file's size.
+	// Read a file, or a range of it, streamed: the first response carries the file's size. Capability
+	// ReadFile; a non-zero length also needs ReadFileLength.
 	ReadFile(ctx context.Context, in *ReadFileRequest, opts ...grpc.CallOption) (DeviceFilesystemExt_ReadFileClient, error)
 	// Write a file, or a range of it, streamed: the first request names the file, and all requests carry
 	// the data in order. SNI responds as the data is sent to the device, and finally with done set.
+	// Capability WriteFile; truncate also needs StatFile and TruncateFile, atomic needs MoveFile, and
+	// verify needs FileCRC32Length.
 	WriteFile(ctx context.Context, opts ...grpc.CallOption) (DeviceFilesystemExt_WriteFileClient, error)
 }
 
@@ -1607,21 +1616,30 @@ func (x *deviceFilesystemExtWriteFileClient) Recv() (*WriteFileResponse, error) 
 // All implementations must embed UnimplementedDeviceFilesystemExtServer
 // for forward compatibility
 type DeviceFilesystemExtServer interface {
-	// Describe a file or folder, and with freeSpace also the card's size and free space (which can take
-	// several seconds the first time after the card is mounted).
+	// Describe a file or folder (capability StatFile), and with freeSpace also the card's size and free
+	// space (capability StatFileFreeSpace; this can take several seconds the first time after the card
+	// is mounted).
 	StatFile(context.Context, *StatFileRequest) (*StatFileResponse, error)
 	// Move or rename a file or folder; the destination may be in another folder, which must exist.
+	// Capability MoveFile.
 	MoveFile(context.Context, *MoveFileRequest) (*MoveFileResponse, error)
-	// Set a file's or folder's modification time and attributes.
+	// Set a file's or folder's modification time and attributes. Capability SetFileInfo.
 	SetFileInfo(context.Context, *SetFileInfoRequest) (*SetFileInfoResponse, error)
-	// Shorten a file.
+	// Shorten a file. Capability TruncateFile.
 	TruncateFile(context.Context, *TruncateFileRequest) (*TruncateFileResponse, error)
-	// Compute on the device the CRC-32 (as zlib's crc32) of a file, or of a range of it.
+	// Compute on the device the sizes and CRC-32s (as zlib's crc32) of files, or of ranges of them, so
+	// that a client can tell which files the card already has, or check an upload, without reading them
+	// back. Capability FileCRC32; a file with a non-zero length also needs FileCRC32Length, and mode
+	// FileCRC32ModeKey needs FileCRC32Key. A file that cannot be hashed gets a status in its result;
+	// the call itself fails only for bad arguments or a device problem.
 	FileCRC32(context.Context, *FileCRC32Request) (*FileCRC32Response, error)
-	// Read a file, or a range of it, streamed: the first response carries the file's size.
+	// Read a file, or a range of it, streamed: the first response carries the file's size. Capability
+	// ReadFile; a non-zero length also needs ReadFileLength.
 	ReadFile(*ReadFileRequest, DeviceFilesystemExt_ReadFileServer) error
 	// Write a file, or a range of it, streamed: the first request names the file, and all requests carry
 	// the data in order. SNI responds as the data is sent to the device, and finally with done set.
+	// Capability WriteFile; truncate also needs StatFile and TruncateFile, atomic needs MoveFile, and
+	// verify needs FileCRC32Length.
 	WriteFile(DeviceFilesystemExt_WriteFileServer) error
 	mustEmbedUnimplementedDeviceFilesystemExtServer()
 }

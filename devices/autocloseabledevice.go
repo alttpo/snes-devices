@@ -472,9 +472,9 @@ func (a *autoCloseableDevice) TruncateFile(ctx context.Context, path string, siz
 	})
 }
 
-func (a *autoCloseableDevice) FileCRC32(ctx context.Context, path string, offset, length uint32) (crc uint32, n uint32, err error) {
-	err = ext(a, ctx, "FileCRC32", path, func(f DeviceFilesystemExt) (err error) {
-		crc, n, err = f.FileCRC32(ctx, path, offset, length)
+func (a *autoCloseableDevice) FileCRC32(ctx context.Context, mode sni.FileCRC32Mode, files []FileCRC32File) (res []FileCRC32Result, err error) {
+	err = ext(a, ctx, "FileCRC32", files, func(f DeviceFilesystemExt) (err error) {
+		res, err = f.FileCRC32(ctx, mode, files)
 		return
 	})
 	return

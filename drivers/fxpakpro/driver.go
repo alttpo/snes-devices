@@ -77,10 +77,20 @@ var driverCapabilities = []sni.DeviceCapability{
 	sni.DeviceCapability_PutFile,
 	sni.DeviceCapability_GetFile,
 	sni.DeviceCapability_BootFile,
-	// with firmware that has the USB protocol extensions:
+	// with firmware that has the USB protocol extensions (extCapsFor):
 	sni.DeviceCapability_WatchMemory,
 	sni.DeviceCapability_SRAMControl,
-	sni.DeviceCapability_FilesystemExt,
+	sni.DeviceCapability_StatFile,
+	sni.DeviceCapability_StatFileFreeSpace,
+	sni.DeviceCapability_MoveFile,
+	sni.DeviceCapability_SetFileInfo,
+	sni.DeviceCapability_TruncateFile,
+	sni.DeviceCapability_FileCRC32,
+	sni.DeviceCapability_FileCRC32Length,
+	sni.DeviceCapability_FileCRC32Key,
+	sni.DeviceCapability_ReadFile,
+	sni.DeviceCapability_ReadFileLength,
+	sni.DeviceCapability_WriteFile,
 }
 
 // capabilitiesFor returns the capabilities of a port whose firmware has the
@@ -88,19 +98,8 @@ var driverCapabilities = []sni.DeviceCapability{
 // them all.
 func capabilitiesFor(e extInfo, known bool) (caps []sni.DeviceCapability) {
 	for _, c := range driverCapabilities {
-		switch c {
-		case sni.DeviceCapability_WatchMemory:
-			if known && !e.has(extCapWatch) {
-				continue
-			}
-		case sni.DeviceCapability_SRAMControl:
-			if known && !e.has(extCapSRAM) {
-				continue
-			}
-		case sni.DeviceCapability_FilesystemExt:
-			if known && !e.has(extCapsFilesystemExt) {
-				continue
-			}
+		if need, ok := extCapsFor[c]; ok && known && !e.has(need) {
+			continue
 		}
 		caps = append(caps, c)
 	}

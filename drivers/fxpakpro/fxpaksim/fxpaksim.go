@@ -133,6 +133,15 @@ type Device struct {
 	// area).
 	ExtInfoRecords1, ExtInfoRecords2 []byte
 
+	// CRCKeyMode makes $10 CRC serve sd2snes+'s key mode (command byte 16 =
+	// 1). Without it the byte is ignored, as this firmware does. Report it
+	// with ExtInfoOnly (ext_caps bit 2).
+	CRCKeyMode bool
+
+	// CRCBusy makes $10 CRC answer status 2, as sd2snes+ does outside its
+	// menu.
+	CRCBusy bool
+
 	closed chan struct{}
 	wg     sync.WaitGroup
 }

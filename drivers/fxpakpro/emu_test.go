@@ -74,7 +74,7 @@ func runDeviceSuite(t *testing.T, d *Device, scratch, counter uint32) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	if !d.ext.has(extCapsFilesystemExt | extCapSRAM | extCapWatch) {
+	if !d.ext.has(extCapsFiles | extCapSRAM | extCapWatch) {
 		t.Fatalf("ext %+v", d.ext)
 	}
 
@@ -130,8 +130,8 @@ func runDeviceSuite(t *testing.T, d *Device, scratch, counter uint32) {
 		t.Fatalf("GetFile %d %v", n, err)
 	}
 	// a range CRC across the device's per-command budget, and a verified write in the middle
-	if crc, _, err := d.FileCRC32(ctx, dir+"/a.bin", 7, 250_000); err != nil || crc != crc32.ChecksumIEEE(data[7:250_007]) {
-		t.Fatalf("crc %08x %v", crc, err)
+	if r, err := crcOne(ctx, d, dir+"/a.bin", 7, 250_000); err != nil || r.CRC32 != crc32.ChecksumIEEE(data[7:250_007]) || r.Length != 250_000 {
+		t.Fatalf("crc %+v %v", r, err)
 	}
 	patch := bytes.Repeat([]byte{0xA5}, 5000)
 	if res, err := d.WriteFile(ctx, devices.WriteFileRequest{Path: dir + "/a.bin", Offset: 100_000, Size: uint32(len(patch)), Verify: true},
@@ -139,14 +139,14 @@ func runDeviceSuite(t *testing.T, d *Device, scratch, counter uint32) {
 		t.Fatalf("%+v %v", res, err)
 	}
 	copy(data[100_000:], patch)
-	if crc, n, err := d.FileCRC32(ctx, dir+"/a.bin", 0, 0); err != nil || n != uint32(len(data)) || crc != crc32.ChecksumIEEE(data) {
-		t.Fatalf("crc %08x n %d %v", crc, n, err)
+	if r, err := crcOne(ctx, d, dir+"/a.bin", 0, 0); err != nil || r.Length != uint32(len(data)) || r.CRC32 != crc32.ChecksumIEEE(data) {
+		t.Fatalf("crc %+v %v", r, err)
 	}
 	if err = d.TruncateFile(ctx, dir+"/a.bin", 1000); err != nil {
 		t.Fatal(err)
 	}
-	if crc, _, err := d.FileCRC32(ctx, dir+"/a.bin", 0, 0); err != nil || crc != crc32.ChecksumIEEE(data[:1000]) {
-		t.Fatalf("crc %08x %v", crc, err)
+	if r, err := crcOne(ctx, d, dir+"/a.bin", 0, 0); err != nil || r.CRC32 != crc32.ChecksumIEEE(data[:1000]) {
+		t.Fatalf("crc %+v %v", r, err)
 	}
 	if _, err = d.PutFile(ctx, dir+"/b.bin", 3, bytes.NewReader([]byte("abc")), nil); err != nil {
 		t.Fatal(err)

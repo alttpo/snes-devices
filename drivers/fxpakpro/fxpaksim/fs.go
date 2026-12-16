@@ -1,6 +1,7 @@
 package fxpaksim
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
@@ -455,6 +456,13 @@ func (c *conn) crcCommand(cmd []byte) error {
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.CRCBusy {
+		return c.send(response(2))
+	}
+	key := d.CRCKeyMode && cmd[16] == 1
+	if key {
+		off, reg, length = 0, 0xFFFFFFFF, 0
+	}
 	rest := cmd[256:512]
 	n := 0
 	for n < 16 {
@@ -471,7 +479,18 @@ func (c *conn) crcCommand(cmd []byte) error {
 		p := string(rest[:z])
 		e := r[16+12*n : 28+12*n]
 		st := byte(1)
-		if f, fr := d.fs.lookup(p); strings.HasPrefix(p, "/") && fr == 0 && !f.dir {
+		if f, fr := d.fs.lookup(p); key && strings.HasPrefix(p, "/") && fr == 0 && !f.dir {
+			// sd2snes+'s quick key, whole in this command
+			hdr, body := romBody(p, f.data)
+			k := crc32.ChecksumIEEE(body[:min(len(body), keySpan)])
+			if len(body) > keyAt2 {
+				k = crc32.Update(k, crc32.IEEETable, body[keyAt2:min(len(body), keyAt2+keySpan)])
+			}
+			st = 0
+			e[1], e[2] = 1, hdr
+			binary.BigEndian.PutUint32(e[4:], uint32(len(body)))
+			binary.BigEndian.PutUint32(e[8:], k)
+		} else if !key && strings.HasPrefix(p, "/") && fr == 0 && !f.dir {
 			size := uint32(len(f.data))
 			stop := size
 			if n == 0 && length != 0 && off <= size && length < size-off {
@@ -503,10 +522,37 @@ func (c *conn) crcCommand(cmd []byte) error {
 			}
 		}
 		e[0] = st
+		if key {
+			e[1] = 1
+		}
 		n++
 		rest = rest[z+1:]
 		off, reg = 0, 0xFFFFFFFF
 	}
 	r[6] = byte(n)
 	return c.send(r)
+}
+
+// sd2snes+'s quick key (its romidx_fmt.h): the body's [0, keySpan) and
+// [keyAt2, keyAt2+keySpan), each cut at the body's end.
+const (
+	keySpan = 65536
+	keyAt2  = 131072
+)
+
+// romBody is sd2snes+'s rom_body_span without .sfrom containers: the header
+// kind and the file without it.
+func romBody(p string, data []byte) (hdr byte, body []byte) {
+	ext := ""
+	if i := strings.LastIndexByte(p, '.'); i >= 0 {
+		ext = strings.ToLower(p[i:])
+	}
+	switch {
+	case len(data) >= 16 && (ext == ".nes" && bytes.HasPrefix(data, []byte("NES\x1a"))) ||
+		(ext == ".fds" && bytes.HasPrefix(data, []byte("FDS\x1a"))):
+		return 2, data[16:]
+	case len(data)%1024 == 512:
+		return 1, data[512:]
+	}
+	return 0, data
 }

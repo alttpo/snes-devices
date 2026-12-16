@@ -143,97 +143,176 @@ func (d *Device) truncate(ctx context.Context, p string, size uint32) error {
 	return err
 }
 
-func (d *Device) FileCRC32(ctx context.Context, p string, offset, length uint32) (crc uint32, n uint32, err error) {
-	if !d.ext.has(extCapCRC) {
-		return 0, 0, d.unsupported("crc32")
+// crcMaxPaths is how many paths one $10 CRC command takes.
+const crcMaxPaths = 16
+
+// statusCRCBusy is sd2snes+'s answer to $10 CRC outside its menu.
+const statusCRCBusy = 2
+
+func (d *Device) FileCRC32(ctx context.Context, mode sni.FileCRC32Mode, files []devices.FileCRC32File) ([]devices.FileCRC32Result, error) {
+	switch mode {
+	case sni.FileCRC32Mode_FileCRC32ModeFile:
+		if !d.ext.has(extCapCRC) {
+			return nil, d.unsupported("crc32")
+		}
+	case sni.FileCRC32Mode_FileCRC32ModeKey:
+		if !d.ext.has(extCapCRC | extCapCRCKey) {
+			return nil, d.unsupported("crc32 quick keys")
+		}
+	default:
+		return nil, d.NonFatalError(invalidArgument("crc32: unknown mode %v", mode))
+	}
+	for _, f := range files {
+		if err := checkCRCFile(mode, f); err != nil {
+			return nil, d.NonFatalError(err)
+		}
+		if f.Length != 0 && !d.ext.has(extCapCRCLength) {
+			return nil, d.unsupported("crc32 with a length")
+		}
+	}
+	if len(files) == 0 {
+		return nil, nil
 	}
 	ctx, unlock, err := d.lockOp(ctx, "crc32")
 	if err != nil {
-		return
+		return nil, err
 	}
 	defer unlock()
-	return d.crc32(ctx, p, offset, length)
+	return d.crc32(ctx, mode, files)
 }
 
-// crc32 is FileCRC32 with the operation lock held.
-func (d *Device) crc32(ctx context.Context, p string, offset, length uint32) (crc uint32, n uint32, err error) {
-	// toEnd: hash to the end of the file, with the command's length 0, which
-	// every $10 CRC understands; a range that stops short needs its length
-	toEnd := length == 0
-	if d.ext.has(extCapStat) {
-		// check the range first, for clearer errors
-		var st devices.FileStat
-		if st, err = d.stat(ctx, p, false); err != nil {
-			return
-		}
-		if st.IsDir() {
-			return 0, 0, d.NonFatalError(devices.WithCode(codes.NotFound, fmt.Errorf("crc32: %s is a folder", p)))
-		}
-		if offset > st.Size {
-			return 0, 0, d.NonFatalError(devices.WithCode(codes.OutOfRange, fmt.Errorf("crc32: offset %d is past the end of the file (%d bytes)", offset, st.Size)))
-		}
-		if length == 0 {
-			length = st.Size - offset
-		} else if uint64(offset)+uint64(length) > uint64(st.Size) {
-			return 0, 0, d.NonFatalError(devices.WithCode(codes.OutOfRange, fmt.Errorf("crc32: %d bytes from %d run past the end of the file (%d bytes)", length, offset, st.Size)))
-		}
-		if length == 0 {
-			return 0, 0, nil
-		}
-		toEnd = offset+length == st.Size
+// checkCRCFile checks one file of a FileCRC32 request.
+func checkCRCFile(mode sni.FileCRC32Mode, f devices.FileCRC32File) error {
+	if f.Path == "" {
+		return invalidArgument("crc32: empty path")
 	}
-	if !toEnd && !d.ext.has(extCapCRCLength) {
-		return 0, 0, d.unsupported("crc32 of a range that stops before the end of the file")
+	if len(f.Path) > 255 {
+		return invalidArgument("crc32: path is longer than 255 bytes")
 	}
+	for i := 0; i < len(f.Path); i++ {
+		if f.Path[i] == 0 {
+			return invalidArgument("crc32: path contains a NUL byte")
+		}
+	}
+	if mode == sni.FileCRC32Mode_FileCRC32ModeKey && (f.Offset != 0 || f.Length != 0) {
+		return invalidArgument("crc32: quick keys take no offset or length")
+	}
+	return nil
+}
 
-	// $10 CRC (sd2snes+'s layout): the device reads for about 100 ms per
-	// command and says where to resume. The register starts fresh at offset:
-	// $FFFFFFFF is zlib's initial register.
-	off, reg := offset, uint32(0xFFFFFFFF)
-	for {
+// crc32 is FileCRC32 with the operation lock held and the files checked.
+//
+// $10 CRC (sd2snes+'s layout, README.USB-Extensions.md section 6.1) takes up
+// to 16 paths; the offset (as a resume point) and the length apply to the
+// first only. So a command starts with any file and goes on with as many
+// whole files as fit. The device reads for about 100 ms per command, then
+// says how many paths it finished and where the next one stopped; the next
+// command starts there.
+func (d *Device) crc32(ctx context.Context, mode sni.FileCRC32Mode, files []devices.FileCRC32File) ([]devices.FileCRC32Result, error) {
+	key := mode == sni.FileCRC32Mode_FileCRC32ModeKey
+	res := make([]devices.FileCRC32Result, len(files))
+
+	// resume point of files[i]: where the next command starts it, and the
+	// CRC register there; $FFFFFFFF is zlib's initial register
+	i := 0
+	off, reg := files[0].Offset, uint32(0xFFFFFFFF)
+	for i < len(files) {
 		sb := newCommand(OpCRC, SpaceFILE, FlagNONE)
-		if err = putPath(sb, p); err != nil {
-			return 0, 0, d.NonFatalError(err)
-		}
+		first := files[i]
 		binary.BigEndian.PutUint32(sb[8:], off)
 		binary.BigEndian.PutUint32(sb[12:], reg)
-		if !toEnd {
-			binary.BigEndian.PutUint32(sb[252:], length-(off-offset))
+		if first.Length != 0 {
+			// what is left of the range; never 0, which would mean to the end
+			hashed := off - first.Offset
+			binary.BigEndian.PutUint32(sb[252:], first.Length-hashed)
 		}
-		var rsp []byte
-		if rsp, err = d.simpleCommand(ctx, "crc32", sb); err != nil {
-			return 0, 0, err
+		if key {
+			sb[16] = 1
 		}
-		switch {
-		case rsp[6] >= 1:
-			e := rsp[16:28]
-			switch e[0] {
-			case 0:
-				n = length
-				if toEnd {
-					// the file's size, as the device saw it
-					size := binary.BigEndian.Uint32(e[4:8])
-					if size < offset {
-						return 0, 0, d.FatalError(fmt.Errorf("crc32: the device hashed from %d of a %d-byte file", offset, size))
-					}
-					n = size - offset
+		// the paths: the first, then whole files while they fit
+		p, n := 256, 0
+		for j := i; j < len(files) && n < crcMaxPaths; j++ {
+			f := files[j]
+			if j > i && (f.Offset != 0 || f.Length != 0) {
+				break
+			}
+			if p+len(f.Path)+1 > 512 {
+				break
+			}
+			copy(sb[p:], f.Path)
+			p += len(f.Path) + 1
+			n++
+		}
+
+		rsp, err := d.crcCommand(ctx, sb)
+		if err != nil {
+			return nil, err
+		}
+		done, partial := int(rsp[6]), rsp[7] == 1
+		if done > n || (done == n && partial) {
+			return nil, d.FatalError(fmt.Errorf("crc32: the device finished %d of %d paths (partial %v)", done, n, partial))
+		}
+		for k := 0; k < done; k++ {
+			e := rsp[16+12*k : 28+12*k]
+			f := files[i+k]
+			r := devices.FileCRC32Result{Status: sni.FileCRC32Status(e[0])}
+			if r.Status == sni.FileCRC32Status_FileCRC32StatusOK {
+				if key && e[1] != 1 {
+					// firmware that ignores key mode hashes whole files
+					return nil, d.NonFatalError(devices.WithCode(codes.Unimplemented,
+						fmt.Errorf("crc32: the device hashed %s whole instead of its quick key", f.Path)))
 				}
-				return binary.BigEndian.Uint32(e[8:12]), n, nil
-			case 1:
-				return 0, 0, d.NonFatalError(devices.WithCode(codes.NotFound, fmt.Errorf("crc32: %s could not be opened", p)))
-			default:
-				return 0, 0, d.NonFatalError(fmt.Errorf("crc32: reading %s failed, or offset %d is past its end", p, offset))
+				r.Size = binary.BigEndian.Uint32(e[4:8])
+				r.CRC32 = binary.BigEndian.Uint32(e[8:12])
+				if key {
+					r.Header = sni.FileCRC32Header(e[2])
+				} else {
+					if f.Offset > r.Size {
+						return nil, d.FatalError(fmt.Errorf("crc32: the device hashed %s from %d, past its end (%d bytes)", f.Path, f.Offset, r.Size))
+					}
+					r.Offset = f.Offset
+					r.Length = r.Size - f.Offset
+					if f.Length != 0 {
+						r.Length = min(r.Length, f.Length)
+					}
+				}
 			}
-		case rsp[7] == 1:
-			next := binary.BigEndian.Uint32(rsp[8:12])
-			if next <= off || (!toEnd && next-offset > length) {
-				return 0, 0, d.FatalError(fmt.Errorf("crc32: the device resumes at %d after %d", next, off))
-			}
-			off, reg = next, binary.BigEndian.Uint32(rsp[12:16])
-		default:
-			return 0, 0, d.FatalError(fmt.Errorf("crc32: the device finished no path and none in part"))
+			res[i+k] = r
 		}
+		if done > 0 {
+			i += done
+			if i < len(files) {
+				off, reg = files[i].Offset, 0xFFFFFFFF
+			}
+		}
+		if !partial {
+			if done == 0 {
+				return nil, d.FatalError(fmt.Errorf("crc32: the device finished no path and none in part"))
+			}
+			continue
+		}
+		// files[i] was started and not finished
+		if key {
+			return nil, d.FatalError(fmt.Errorf("crc32: the device split the quick key of %s", files[i].Path))
+		}
+		f := files[i]
+		next := binary.BigEndian.Uint32(rsp[8:12])
+		if next <= off || (f.Length != 0 && next-f.Offset >= f.Length) {
+			return nil, d.FatalError(fmt.Errorf("crc32: the device resumes %s at %d after %d", f.Path, next, off))
+		}
+		off, reg = next, binary.BigEndian.Uint32(rsp[12:16])
 	}
+	return res, nil
+}
+
+// crcCommand sends one $10 CRC command and returns its response block.
+func (d *Device) crcCommand(ctx context.Context, sb []byte) (rsp []byte, err error) {
+	rsp, err = d.simpleCommand(ctx, "crc32", sb)
+	if err != nil && rsp != nil && rsp[5] == statusCRCBusy {
+		// sd2snes+ serves CRC only in its menu
+		return nil, d.NonFatalError(devices.WithCode(codes.Unavailable, fmt.Errorf("crc32: the device cannot compute CRCs now (sd2snes+ does only in its menu)")))
+	}
+	return
 }
 
 func (d *Device) ReadFile(ctx context.Context, p string, offset, length uint32, w io.Writer, sizeReceived devices.SizeReceivedFunc, progress devices.ProgressReportFunc) (n uint32, err error) {
@@ -319,7 +398,7 @@ func (d *Device) WriteFile(ctx context.Context, req devices.WriteFileRequest, r 
 	}
 	if (req.Truncate && !d.ext.has(extCapStat|extCapTruncate)) ||
 		(req.Atomic && !d.ext.has(extCapMove)) ||
-		(req.Verify && !d.ext.has(extCapCRC)) {
+		(req.Verify && !d.ext.has(extCapCRC|extCapCRCLength)) {
 		return res, d.unsupported("write file")
 	}
 
@@ -356,14 +435,17 @@ func (d *Device) WriteFile(ctx context.Context, req devices.WriteFileRequest, r 
 	res.CRC32 = h.Sum32()
 
 	if req.Verify {
-		var crc uint32
-		if crc, _, err = d.crc32(ctx, target, req.Offset, req.Size); err != nil {
-			return
-		}
-		if req.Size > 0 && crc != res.CRC32 {
-			return res, d.NonFatalError(devices.WithCode(codes.DataLoss, fmt.Errorf(
-				"write file: %s: the device's CRC-32 %08x of the written range does not match the data's %08x",
-				target, crc, res.CRC32)))
+		if req.Size > 0 {
+			var crc []devices.FileCRC32Result
+			crc, err = d.crc32(ctx, sni.FileCRC32Mode_FileCRC32ModeFile, []devices.FileCRC32File{{Path: target, Offset: req.Offset, Length: req.Size}})
+			if err != nil {
+				return
+			}
+			if c := crc[0]; c.Status != sni.FileCRC32Status_FileCRC32StatusOK || c.Length != req.Size || c.CRC32 != res.CRC32 {
+				return res, d.NonFatalError(devices.WithCode(codes.DataLoss, fmt.Errorf(
+					"write file: %s: the device's CRC-32 of the written range (status %v, %d bytes, %08x) does not match the data's (%d bytes, %08x)",
+					target, c.Status, c.Length, c.CRC32, req.Size, res.CRC32)))
+			}
 		}
 		res.Verified = true
 	}
