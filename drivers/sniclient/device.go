@@ -193,7 +193,7 @@ func (d *Device) ReadDirectory(ctx context.Context, path string) ([]devices.DirE
 	}
 	entries := make([]devices.DirEntry, 0, len(rsp.GetEntries()))
 	for _, e := range rsp.GetEntries() {
-		entries = append(entries, devices.DirEntry{Name: e.GetName(), Type: e.GetType()})
+		entries = append(entries, devices.DirEntryFromProto(e))
 	}
 	return entries, nil
 }

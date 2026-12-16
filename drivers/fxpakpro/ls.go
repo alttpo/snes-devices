@@ -6,7 +6,59 @@ import (
 	"fmt"
 	"github.com/alttpo/snes-devices/devices"
 	"github.com/alttpo/snes-devices/protos/sni"
+	"strconv"
+	"strings"
 )
+
+// LS file-info flags: command byte 7 asks sd2snes v1.12.0 and later to put
+// these fields, in this order and little-endian, between each entry's type
+// byte and its name (usbinterface.c, USBINT_FI_FLAGS_*). Older firmware
+// ignores the byte and sends type and name only.
+const (
+	lsFlagSize uint8 = 1 << iota // u32 file size
+	lsFlagDate                   // u16 FAT date
+	lsFlagTime                   // u16 FAT time
+	lsFlagAttr                   // u8 FAT attributes
+
+	lsFlagsAll = lsFlagSize | lsFlagDate | lsFlagTime | lsFlagAttr
+)
+
+// lsFlagsFor is the LS flag each ReadDirectory field capability needs.
+var lsFlagsFor = map[sni.DeviceCapability]uint8{
+	sni.DeviceCapability_ReadDirectoryFileSize:       lsFlagSize,
+	sni.DeviceCapability_ReadDirectoryFileDate:       lsFlagDate,
+	sni.DeviceCapability_ReadDirectoryFileTime:       lsFlagTime,
+	sni.DeviceCapability_ReadDirectoryFileAttributes: lsFlagAttr,
+}
+
+// lsFlagsForVersion returns the LS flags the firmware whose INFO version is
+// v understands: all of them from 1.12.0 on. Release builds report their
+// version as "1.12.0"; a leading "v" and anything after the minor number are
+// allowed. Versions that do not parse (SNAPSHOT builds, emulators) get none.
+func lsFlagsForVersion(v string) uint8 {
+	v = strings.TrimPrefix(v, "v")
+	parts := strings.SplitN(v, ".", 3)
+	if len(parts) < 2 {
+		return 0
+	}
+	major, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return 0
+	}
+	// the minor number may be followed by a suffix, as in "12-next"
+	minorS := parts[1]
+	if n := strings.IndexFunc(minorS, func(r rune) bool { return r < '0' || r > '9' }); n >= 0 {
+		minorS = minorS[:n]
+	}
+	minor, err := strconv.Atoi(minorS)
+	if err != nil {
+		return 0
+	}
+	if major > 1 || (major == 1 && minor >= 12) {
+		return lsFlagsAll
+	}
+	return 0
+}
 
 func (d *Device) listFiles(ctx context.Context, path string) (files []devices.DirEntry, err error) {
 	sb := make([]byte, 512)
@@ -14,6 +66,8 @@ func (d *Device) listFiles(ctx context.Context, path string) (files []devices.Di
 	sb[4] = byte(OpLS)
 	sb[5] = byte(SpaceFILE)
 	sb[6] = byte(FlagNONE)
+	lsFlags := d.ext.lsFlags
+	sb[7] = lsFlags
 
 	n := copy(sb[256:], path)
 	binary.BigEndian.PutUint32(sb[252:], uint32(n))
@@ -113,6 +167,31 @@ func (d *Device) listFiles(ctx context.Context, path string) (files []devices.Di
 				}
 				i++
 
+				// the fields asked for in byte 7, in flag order:
+				if i+lsFieldsLen(lsFlags) > 512 {
+					return nil, fmt.Errorf("ls: invalid response packet format")
+				}
+				if lsFlags&lsFlagSize != 0 {
+					v := binary.LittleEndian.Uint32(sb[i:])
+					file.Size = &v
+					i += 4
+				}
+				if lsFlags&lsFlagDate != 0 {
+					v := uint32(binary.LittleEndian.Uint16(sb[i:]))
+					file.FatDate = &v
+					i += 2
+				}
+				if lsFlags&lsFlagTime != 0 {
+					v := uint32(binary.LittleEndian.Uint16(sb[i:]))
+					file.FatTime = &v
+					i += 2
+				}
+				if lsFlags&lsFlagAttr != 0 {
+					v := uint32(sb[i])
+					file.FatAttributes = &v
+					i++
+				}
+
 				// read filename with 0-terminator:
 				start := i
 				for i < 512 && sb[i] != 0 {
@@ -124,7 +203,6 @@ func (d *Device) listFiles(ctx context.Context, path string) (files []devices.Di
 				file.Name = string(sb[start:i])
 				i++
 
-				// file size does not come in this response
 				files = append(files, file)
 			}
 			if i == 512 {
@@ -135,14 +213,25 @@ func (d *Device) listFiles(ctx context.Context, path string) (files []devices.Di
 			}
 		}
 
-		// TODO: go back and fetch file sizes
-		// NOTE: there is no way in the protocol to simply check file size. GET requires downloading the entire file.
-		//for i, file := range files {
-		//	size, err = d.getFile(file.Name)
-		//}
-
 		return
 	})
+	return
+}
+
+// lsFieldsLen is how many bytes the fields of flags add to each entry.
+func lsFieldsLen(flags uint8) (n int) {
+	if flags&lsFlagSize != 0 {
+		n += 4
+	}
+	if flags&lsFlagDate != 0 {
+		n += 2
+	}
+	if flags&lsFlagTime != 0 {
+		n += 2
+	}
+	if flags&lsFlagAttr != 0 {
+		n++
+	}
 	return
 }
 

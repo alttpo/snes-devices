@@ -113,7 +113,10 @@ func probeTCP(host string) bool {
 		}
 	}
 	if string(rsp[:4]) == "USBA" && rsp[4] == byte(OpRESPONSE) && binary.BigEndian.Uint32(rsp[256:260]) != 0 {
-		knownExt.Store("tcp:"+host, parseExtInfo(rsp))
+		e := parseExtInfo(rsp)
+		// the version string is at 260 in both replies
+		e.lsFlags = lsFlagsForVersion(string(rsp[260 : 260+clen(rsp[260:324])]))
+		knownExt.Store("tcp:"+host, e)
 	}
 	return true
 }

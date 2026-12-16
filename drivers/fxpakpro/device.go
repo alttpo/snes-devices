@@ -123,6 +123,7 @@ func (d *Device) Init() (err error) {
 	if d.ext, err = d.extInfo(ctx); err != nil {
 		return
 	}
+	d.ext.lsFlags = lsFlagsForVersion(version)
 	if d.portName != "" {
 		knownExt.Store(d.portName, d.ext)
 	}

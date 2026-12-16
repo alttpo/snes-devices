@@ -418,7 +418,7 @@ func TestExt_files(t *testing.T) {
 	err = d.TruncateFile(ctx, "/roms/game.sfc", 101)
 	wantCode(t, err, codes.InvalidArgument)
 
-	if err = d.SetFileInfo(ctx, "/roms/game.sfc", devices.SetFileInfo{SetTime: true, FDate: 0x5A21, FTime: 0x6000, SetAttr: true, Attr: 1, AttrMask: 1}); err != nil {
+	if err = d.SetFileInfo(ctx, "/roms/game.sfc", devices.SetFileInfo{SetTime: true, FatDate: 0x5A21, FatTime: 0x6000, SetAttr: true, FatAttributes: 1, FatAttributesMask: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if fdate, ftime, attr, _ := sim.Stat("/roms/game.sfc"); fdate != 0x5A21 || ftime != 0x6000 || attr != 0x21 {
@@ -426,7 +426,7 @@ func TestExt_files(t *testing.T) {
 	}
 	err = d.TruncateFile(ctx, "/roms/game.sfc", 0)
 	wantCode(t, err, codes.FailedPrecondition)
-	_ = d.SetFileInfo(ctx, "/roms/game.sfc", devices.SetFileInfo{SetAttr: true, Attr: 0, AttrMask: 1})
+	_ = d.SetFileInfo(ctx, "/roms/game.sfc", devices.SetFileInfo{SetAttr: true, FatAttributes: 0, FatAttributesMask: 1})
 
 	// move into another folder, with and without replace
 	if err = d.MakeDirectory(ctx, "/saves"); err != nil {

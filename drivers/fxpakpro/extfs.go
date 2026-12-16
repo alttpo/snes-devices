@@ -46,9 +46,9 @@ func (d *Device) stat(ctx context.Context, p string, freeSpace bool) (st devices
 	}
 	st = devices.FileStat{
 		Size:          binary.BigEndian.Uint32(rsp[6:10]),
-		FDate:         binary.BigEndian.Uint16(rsp[10:12]),
-		FTime:         binary.BigEndian.Uint16(rsp[12:14]),
-		Attr:          rsp[14],
+		FatDate:       binary.BigEndian.Uint16(rsp[10:12]),
+		FatTime:       binary.BigEndian.Uint16(rsp[12:14]),
+		FatAttributes: rsp[14],
 		ClusterBytes:  binary.BigEndian.Uint32(rsp[16:20]),
 		TotalClusters: binary.BigEndian.Uint32(rsp[20:24]),
 		FreeClusters:  binary.BigEndian.Uint32(rsp[24:28]),
@@ -94,8 +94,8 @@ func (d *Device) SetFileInfo(ctx context.Context, p string, info devices.SetFile
 	if !d.ext.has(extCapSetInfo) {
 		return d.unsupported("set file info")
 	}
-	if info.AttrMask&^0x27 != 0 {
-		return d.NonFatalError(invalidArgument("attribute mask $%02X: only $01, $02, $04 and $20 can be set", info.AttrMask))
+	if info.FatAttributesMask&^0x27 != 0 {
+		return d.NonFatalError(invalidArgument("attribute mask $%02X: only $01, $02, $04 and $20 can be set", info.FatAttributesMask))
 	}
 	sb := newCommand(OpSETINFO, SpaceFILE, FlagNONE)
 	if err := putPath(sb, p); err != nil {
@@ -103,13 +103,13 @@ func (d *Device) SetFileInfo(ctx context.Context, p string, info devices.SetFile
 	}
 	if info.SetTime {
 		sb[8] |= 1
-		binary.BigEndian.PutUint16(sb[9:], info.FDate)
-		binary.BigEndian.PutUint16(sb[11:], info.FTime)
+		binary.BigEndian.PutUint16(sb[9:], info.FatDate)
+		binary.BigEndian.PutUint16(sb[11:], info.FatTime)
 	}
 	if info.SetAttr {
 		sb[8] |= 2
-		sb[13] = info.Attr & info.AttrMask
-		sb[14] = info.AttrMask
+		sb[13] = info.FatAttributes & info.FatAttributesMask
+		sb[14] = info.FatAttributesMask
 	}
 	ctx, unlock, err := d.lockOp(ctx, "set file info")
 	if err != nil {

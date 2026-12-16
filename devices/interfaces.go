@@ -94,6 +94,42 @@ type DeviceFilesystem interface {
 type DirEntry struct {
 	Name string
 	Type sni.DirEntryType
+
+	// The fields below are nil when the device does not report them; each
+	// has its sni.DirEntry counterpart and DeviceCapability.
+
+	// Size is the file's size in bytes, 0 for a directory.
+	Size *uint32
+	// FatDate is the last-modified date in FAT format.
+	FatDate *uint32
+	// FatTime is the last-modified time of day in FAT format.
+	FatTime *uint32
+	// FatAttributes are the FAT attribute bits.
+	FatAttributes *uint32
+}
+
+// DirEntryFromProto converts a gRPC directory entry.
+func DirEntryFromProto(e *sni.DirEntry) DirEntry {
+	return DirEntry{
+		Name:          e.GetName(),
+		Type:          e.GetType(),
+		Size:          e.Size,
+		FatDate:       e.FatDate,
+		FatTime:       e.FatTime,
+		FatAttributes: e.FatAttributes,
+	}
+}
+
+// Proto converts the entry for gRPC.
+func (e DirEntry) Proto() *sni.DirEntry {
+	return &sni.DirEntry{
+		Name:          e.Name,
+		Type:          e.Type,
+		Size:          e.Size,
+		FatDate:       e.FatDate,
+		FatTime:       e.FatTime,
+		FatAttributes: e.FatAttributes,
+	}
 }
 
 type ProgressReportFunc func(current uint32, total uint32)
@@ -212,13 +248,13 @@ type DeviceFilesystemExt interface {
 type FileStat struct {
 	// Size is the file size in bytes; 0 for a folder.
 	Size uint32
-	// FDate and FTime are the FAT date and time of the last modification,
-	// local time.
-	FDate uint16
-	FTime uint16
-	// Attr are the FAT attributes: $01 read-only, $02 hidden, $04 system,
-	// $10 folder, $20 archive.
-	Attr uint8
+	// FatDate and FatTime are the FAT date and time of the last
+	// modification, local time.
+	FatDate uint16
+	FatTime uint16
+	// FatAttributes are the FAT attributes: $01 read-only, $02 hidden,
+	// $04 system, $10 folder, $20 archive.
+	FatAttributes uint8
 
 	// with freeSpace:
 	ClusterBytes  uint32
@@ -226,7 +262,7 @@ type FileStat struct {
 	FreeClusters  uint32
 }
 
-func (s FileStat) IsDir() bool { return s.Attr&0x10 != 0 }
+func (s FileStat) IsDir() bool { return s.FatAttributes&0x10 != 0 }
 
 // FileCRC32File is a file for DeviceFilesystemExt.FileCRC32: Length bytes
 // at most from Offset, 0 meaning to the end of the file. A range that runs
@@ -253,13 +289,13 @@ type FileCRC32Result struct {
 
 type SetFileInfo struct {
 	SetTime bool
-	FDate   uint16
-	FTime   uint16
-	// SetAttr changes the attributes AttrMask selects ($01, $02, $04, $20)
-	// to their values in Attr.
-	SetAttr  bool
-	Attr     uint8
-	AttrMask uint8
+	FatDate uint16
+	FatTime uint16
+	// SetAttr changes the attributes FatAttributesMask selects ($01, $02,
+	// $04, $20) to their values in FatAttributes.
+	SetAttr           bool
+	FatAttributes     uint8
+	FatAttributesMask uint8
 }
 
 type WriteFileRequest struct {

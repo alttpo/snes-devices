@@ -287,6 +287,92 @@ func (c *conn) putFile(cmd []byte) error {
 	return nil
 }
 
+// LS file-info flags (command byte 7), as firmware v1.12.0
+const (
+	lsFlagSize = 1 << iota
+	lsFlagDate
+	lsFlagTime
+	lsFlagAttr
+)
+
+// listCommand serves LS as the firmware does: a response whose size is 1,
+// then blocks of entries (type byte, the fields byte 7 asks for, the
+// NUL-terminated name). An entry that does not fit is preceded by 2, which
+// ends the block; 0xFF ends the listing. A failed listing still sends one
+// block holding 0xFF.
+func (c *conn) listCommand(cmd []byte) error {
+	d := c.d
+	p, _ := path(cmd, 256, 256)
+	var flags uint8
+	if d.LSFileInfo {
+		flags = cmd[7]
+	}
+	bs := blockSize(cmd[6])
+
+	d.mu.Lock()
+	n, fr := d.fs.lookup(p)
+	if fr == 0 && !n.dir {
+		fr = frNoPath
+	}
+	var entries [][]byte
+	if fr == 0 {
+		names := make([]string, 0, len(n.children))
+		for k := range n.children {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			ch := n.children[name]
+			e := []byte{1}
+			if ch.dir {
+				e[0] = 0
+			}
+			if flags&lsFlagSize != 0 {
+				e = binary.LittleEndian.AppendUint32(e, uint32(len(ch.data)))
+			}
+			if flags&lsFlagDate != 0 {
+				e = binary.LittleEndian.AppendUint16(e, ch.fdate)
+			}
+			if flags&lsFlagTime != 0 {
+				e = binary.LittleEndian.AppendUint16(e, ch.ftime)
+			}
+			if flags&lsFlagAttr != 0 {
+				e = append(e, ch.attr)
+			}
+			e = append(append(e, name...), 0)
+			entries = append(entries, e)
+		}
+	}
+	d.mu.Unlock()
+
+	r := response(fr)
+	binary.BigEndian.PutUint32(r[252:], 1)
+	if err := c.send(r); err != nil {
+		return err
+	}
+
+	var out []byte
+	block := make([]byte, 0, bs)
+	for _, e := range entries {
+		if len(block) == bs {
+			out, block = append(out, block...), block[:0]
+		}
+		if len(block)+len(e) > bs {
+			block = append(block, 2)
+			out = append(out, block...)
+			out = append(out, make([]byte, bs-len(block))...)
+			block = block[:0]
+		}
+		block = append(block, e...)
+	}
+	if len(block) == bs {
+		out, block = append(out, block...), block[:0]
+	}
+	block = append(block, 0xFF)
+	out = append(out, block...)
+	return c.sendBlocks(out, bs)
+}
+
 func (c *conn) fsCommand(cmd []byte) error {
 	d := c.d
 	op, flags := cmd[4], cmd[6]

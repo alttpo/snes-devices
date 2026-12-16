@@ -91,14 +91,22 @@ var driverCapabilities = []sni.DeviceCapability{
 	sni.DeviceCapability_ReadFile,
 	sni.DeviceCapability_ReadFileLength,
 	sni.DeviceCapability_WriteFile,
+	// with firmware v1.12.0 and later (lsFlagsFor):
+	sni.DeviceCapability_ReadDirectoryFileSize,
+	sni.DeviceCapability_ReadDirectoryFileDate,
+	sni.DeviceCapability_ReadDirectoryFileTime,
+	sni.DeviceCapability_ReadDirectoryFileAttributes,
 }
 
 // capabilitiesFor returns the capabilities of a port whose firmware has the
-// extensions in e. A port that has not been opened yet is assumed to have
-// them all.
+// extensions in e (and LS flags e.lsFlags). A port that has not been opened
+// yet is assumed to have them all.
 func capabilitiesFor(e extInfo, known bool) (caps []sni.DeviceCapability) {
 	for _, c := range driverCapabilities {
 		if need, ok := extCapsFor[c]; ok && known && !e.has(need) {
+			continue
+		}
+		if need, ok := lsFlagsFor[c]; ok && known && e.lsFlags&need != need {
 			continue
 		}
 		caps = append(caps, c)

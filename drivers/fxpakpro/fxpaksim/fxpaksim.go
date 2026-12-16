@@ -118,6 +118,15 @@ type Device struct {
 	// ROM is the name INFO reports.
 	ROM string
 
+	// Version is the firmware version INFO reports, "1.11.2-sim" unless
+	// set.
+	Version string
+
+	// LSFileInfo makes LS honour command byte 7, the file-info flags of
+	// firmware v1.12.0, as that firmware does; without it the byte is
+	// ignored. Set Version to 1.12.0 or later too, so that the driver asks.
+	LSFileInfo bool
+
 	// NoExtInfo makes INFO ignore the EXT flag, as firmware without the
 	// extensions does: INFO+EXT then gets a plain INFO.
 	NoExtInfo bool
@@ -431,7 +440,11 @@ func (c *conn) command(cmd []byte) error {
 		copy(r[16:252], d.ROM)
 		d.mu.Unlock()
 		binary.BigEndian.PutUint32(r[256:], 0x44000000)
-		copy(r[260:], "1.11.2-sim")
+		if d.Version != "" {
+			copy(r[260:324], d.Version)
+		} else {
+			copy(r[260:], "1.11.2-sim")
+		}
 		copy(r[324:], "fxpaksim")
 		if flags&flagEXT != 0 && !d.NoExtInfo {
 			// INFO+EXT: the marker, then a record per value: caps,
@@ -524,6 +537,9 @@ func (c *conn) command(cmd []byte) error {
 
 	case opCRC:
 		return c.crcCommand(cmd)
+
+	case opLS:
+		return c.listCommand(cmd)
 
 	case opMKDIR, opRM, opMV, opSTAT, opTRUNCATE, opSETINFO:
 		return c.fsCommand(cmd)

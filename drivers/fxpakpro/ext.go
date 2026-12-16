@@ -59,6 +59,10 @@ type extInfo struct {
 	version     uint8
 	maxWatchers int
 	maxRegions  int
+
+	// lsFlags are the LS file-info flags the firmware understands. Unlike
+	// the rest, they come from the plain INFO's version (lsFlagsForVersion).
+	lsFlags uint8
 }
 
 func (e extInfo) has(cap uint64) bool { return e.caps&cap == cap }
