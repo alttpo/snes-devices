@@ -3,6 +3,7 @@ package fxpakpro
 import (
 	"context"
 	"github.com/alttpo/snes-devices/devices"
+	"github.com/alttpo/snes-devices/protos/sni"
 	"testing"
 )
 
@@ -69,7 +70,21 @@ func TestDevice_listFiles(t *testing.T) {
 				t.Errorf("listFiles() error = %v, wantErr %v", err, tt.wantErr)
 				return
 			}
-			t.Log(gotFiles)
+			for _, f := range gotFiles {
+				if d.ext.lsFlags != lsFlagsAll {
+					t.Logf("%v %q", f.Type, f.Name)
+					continue
+				}
+				// firmware v1.12.0 and later: every entry has the file info
+				if f.Size == nil || f.FatDate == nil || f.FatTime == nil || f.FatAttributes == nil {
+					t.Fatalf("%q: file info missing: %+v", f.Name, f)
+				}
+				if (*f.FatAttributes&0x10 != 0) != (f.Type == sni.DirEntryType_Directory) {
+					t.Errorf("%q: type %v but attributes $%02x", f.Name, f.Type, *f.FatAttributes)
+				}
+				t.Logf("%v %q size %d date %04x time %04x attr $%02x",
+					f.Type, f.Name, *f.Size, *f.FatDate, *f.FatTime, *f.FatAttributes)
+			}
 		})
 	}
 }
