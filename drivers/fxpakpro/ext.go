@@ -16,7 +16,7 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
-// ext_caps bits (INFO bytes 12-15)
+// ext_caps bits (INFO+EXT bytes 24-27)
 const (
 	extCapFilesystem uint32 = 1 << iota // $10-$13
 	extCapFileEXT                       // EXT on GET, PUT and MV in the file space
@@ -31,21 +31,58 @@ type extInfo struct {
 	version     uint8
 	maxWatchers int
 	maxRegions  int
-	maxCRC      uint32
 }
 
 func (e extInfo) has(cap uint32) bool { return e.caps&cap == cap }
 
-// parseExtInfo reads the extension fields of an INFO response block.
+// extInfoMark is at bytes 16-23 of the reply to INFO+EXT. Firmware without
+// the extensions ignores EXT on INFO and sends a plain INFO, whose bytes
+// 16-23 start the current file name: '/' or NUL, never this.
+const extInfoMark = "USBA-EXT"
+
+// The reply's record areas, [start, end), read in this order
+// (README.USB-Extensions.md section 4.1).
+var extInfoAreas = [2][2]int{{24, 252}, {388, 512}}
+
+// extTagUSBExt is the record of the USB extensions: caps and limits.
+const extTagUSBExt = 0x01
+
+// extInfoRecords calls f with each record's tag and payload, area 1 then
+// area 2. Tag 0 ends an area; a record that would run past its area's end
+// ends it too, unread.
+func extInfoRecords(rsp []byte, f func(tag byte, payload []byte)) {
+	for _, a := range extInfoAreas {
+		for p := a[0]; p < a[1] && rsp[p] != 0; {
+			if p+2 > a[1] || p+2+int(rsp[p+1]) > a[1] {
+				break
+			}
+			n := int(rsp[p+1])
+			f(rsp[p], rsp[p+2:p+2+n])
+			p += 2 + n
+		}
+	}
+}
+
+// newExtInfoCommand is INFO+EXT (README.USB-Extensions.md section 4).
+func newExtInfoCommand() []byte {
+	return newCommand(OpINFO, SpaceSNES, FlagEXT)
+}
+
+// parseExtInfo reads the reply to INFO+EXT: the zero value when it is a
+// plain INFO (no marker).
 func parseExtInfo(rsp []byte) (e extInfo) {
-	e.caps = binary.BigEndian.Uint32(rsp[12:16])
-	if e.caps == 0 {
+	if len(rsp) < 512 || string(rsp[16:24]) != extInfoMark {
 		return extInfo{}
 	}
-	e.version = rsp[388]
-	e.maxWatchers = int(rsp[389])
-	e.maxRegions = int(binary.BigEndian.Uint16(rsp[390:392]))
-	e.maxCRC = binary.BigEndian.Uint32(rsp[392:396])
+	extInfoRecords(rsp, func(tag byte, p []byte) {
+		// a longer payload has fields of a later version; a shorter one is unusable
+		if tag == extTagUSBExt && len(p) >= 8 {
+			e.caps = binary.BigEndian.Uint32(p[0:4])
+			e.version = p[4]
+			e.maxWatchers = int(p[5])
+			e.maxRegions = int(binary.BigEndian.Uint16(p[6:8]))
+		}
+	})
 	return
 }
 
@@ -64,7 +101,15 @@ const (
 	statusNotAvailable = 0x81
 	statusBusy         = 0x82
 	statusRejected     = 0x83
+
+	// FR_INVALID_PARAMETER: GET/PUT+EXT with an offset past the end of the
+	// file (as sd2snes+'s FILEOFF answers it)
+	statusInvalidParameter = 0x13
 )
+
+// fileOffAt is where GET/PUT+EXT carry their offset (sd2snes+'s
+// NB_USB_FILEOFF_AT): bytes 248-251, big-endian.
+const fileOffAt = 248
 
 var fresultNames = [...]string{
 	"FR_OK", "FR_DISK_ERR", "FR_INT_ERR", "FR_NOT_READY", "FR_NO_FILE", "FR_NO_PATH", "FR_INVALID_NAME",

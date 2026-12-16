@@ -98,7 +98,8 @@ func probeTCP(host string) bool {
 	}
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(300 * time.Millisecond))
-	cmd := newCommand(OpINFO, SpaceSNES, FlagNONE)
+	// INFO+EXT: older firmware sends a plain INFO, which parseExtInfo reads as none
+	cmd := newExtInfoCommand()
 	if _, err = c.Write(cmd); err != nil {
 		return true
 	}

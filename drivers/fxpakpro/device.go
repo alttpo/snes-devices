@@ -120,9 +120,11 @@ func (d *Device) Init() (err error) {
 		return
 	}
 	version, device, rom := r.version, r.device, r.rom
-	d.ext = r.ext
+	if d.ext, err = d.extInfo(ctx); err != nil {
+		return
+	}
 	if d.portName != "" {
-		knownExt.Store(d.portName, r.ext)
+		knownExt.Store(d.portName, d.ext)
 	}
 	if len(version) == 0 {
 		err = d.FatalError(fmt.Errorf("bad INFO response; device version is empty"))

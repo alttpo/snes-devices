@@ -54,14 +54,105 @@ func fx(addr uint32) devices.AddressTuple {
 }
 
 func TestExt_opcodes(t *testing.T) {
-	if OpSTAT != 0x10 || OpWATCH_END != 0x18 || FlagEXT != 0x20 {
-		t.Fatalf("OpSTAT $%02x OpWATCH_END $%02x FlagEXT $%02x", OpSTAT, OpWATCH_END, FlagEXT)
+	if OpCRC != 0x10 || OpSTAT != 0x11 || OpWATCH_END != 0x18 || FlagEXT != 0x20 {
+		t.Fatalf("OpCRC $%02x OpSTAT $%02x OpWATCH_END $%02x FlagEXT $%02x", OpCRC, OpSTAT, OpWATCH_END, FlagEXT)
+	}
+}
+
+// Firmware without the extensions (upstream, sd2snes+) answers INFO+EXT with
+// a plain INFO: no marker, so no extensions, whatever its other bytes hold.
+func TestExt_infoPlain(t *testing.T) {
+	sim, err := fxpaksim.Listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sim.Close() })
+	sim.NoExtInfo = true
+	d, err := openTCPDevice(sim.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	if d.ext != (extInfo{}) {
+		t.Fatalf("ext %+v", d.ext)
+	}
+
+	// sd2snes+'s plain INFO: counters at 12-15, 'UIN1' at 388
+	rsp := make([]byte, 512)
+	copy(rsp, "USBA\x0f")
+	copy(rsp[12:], []byte{3, 0, 1, 0})
+	copy(rsp[16:], "/roms/game.sfc")
+	copy(rsp[388:], "UIN1\x01\x02\x03\x04")
+	if e := parseExtInfo(rsp); e != (extInfo{}) {
+		t.Fatalf("plain INFO parsed as %+v", e)
+	}
+}
+
+// INFO+EXT records: unknown tags are skipped, area 2 is read, a longer $01
+// parses, and records that do not fit their area are ignored.
+func TestExt_infoRecords(t *testing.T) {
+	usb := []byte{0x01, 8, 0, 0, 0, 0x1F, 1, 16, 1, 0}
+	want := extInfo{caps: 0x1F, version: 1, maxWatchers: 16, maxRegions: 256}
+	reply := func(area1, area2 []byte) []byte {
+		r := make([]byte, 512)
+		copy(r, "USBA\x0f")
+		copy(r[16:], extInfoMark)
+		copy(r[24:252], area1)
+		copy(r[388:], area2)
+		return r
+	}
+	cat := func(bs ...[]byte) (out []byte) {
+		for _, b := range bs {
+			out = append(out, b...)
+		}
+		return
+	}
+	longer := cat([]byte{0x01, 12}, usb[2:], []byte{9, 9, 9, 9})
+	overrun := []byte{0x42, 250} // runs past the end of area 1
+	tail := make([]byte, 124-6)  // fills area 2 up to 6 bytes before its end
+
+	for _, tc := range []struct {
+		name         string
+		area1, area2 []byte
+		want         extInfo
+	}{
+		{"first", usb, nil, want},
+		{"after unknown tags", cat([]byte{0x42, 3, 1, 2, 3, 0x80, 0}, usb), nil, want},
+		{"in area 2", []byte{0x42, 1, 7}, usb, want},
+		{"longer payload", longer, nil, want},
+		{"shorter payload", []byte{0x01, 4, 0, 0, 0, 0x1F}, nil, extInfo{}},
+		{"after a record past the area end", cat(overrun), nil, extInfo{}},
+		{"area 2 after an overrun in area 1", overrun, usb, want},
+		{"past the end of area 2", nil, cat([]byte{0x42, byte(len(tail) - 2)}, tail[2:], usb), extInfo{}},
+		{"after the end tag", cat([]byte{0x00}, usb), nil, extInfo{}},
+		{"none", nil, nil, extInfo{}},
+	} {
+		if got := parseExtInfo(reply(tc.area1, tc.area2)); got != tc.want {
+			t.Errorf("%s: %+v, want %+v", tc.name, got, tc.want)
+		}
+	}
+
+	// the simulator with other firmware's records around ours
+	sim, err := fxpaksim.Listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sim.Close() })
+	sim.ExtInfoRecords1 = []byte{0x42, 4, 'U', 'I', 'N', '1'}
+	sim.ExtInfoRecords2 = []byte{0x43, 2, 1, 2}
+	d, err := openTCPDevice(sim.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	if d.ext.caps != 0xF || d.ext.maxWatchers != 16 || d.ext.maxRegions != 256 {
+		t.Fatalf("ext %+v", d.ext)
 	}
 }
 
 func TestExt_info(t *testing.T) {
 	_, d := newSim(t)
-	if d.ext.caps != 0xF || d.ext.maxWatchers != 16 || d.ext.maxRegions != 256 || d.ext.maxCRC != 65536 {
+	if d.ext.caps != 0xF || d.ext.maxWatchers != 16 || d.ext.maxRegions != 256 {
 		t.Fatalf("ext %+v", d.ext)
 	}
 	wi, err := d.WatchInfo(ctxT(t))
@@ -156,6 +247,15 @@ func TestExt_files(t *testing.T) {
 	crc, _, err = d.FileCRC32(ctx, "/roms/game.sfc", 70000, 100)
 	if err != nil || crc != crc32.ChecksumIEEE(data[70000:70100]) {
 		t.Fatalf("crc %08x %v", crc, err)
+	}
+	// a mid-file range longer than one command's budget, and to the end from an offset
+	crc, _, err = d.FileCRC32(ctx, "/roms/game.sfc", 1000, 150_000)
+	if err != nil || crc != crc32.ChecksumIEEE(data[1000:151000]) {
+		t.Fatalf("crc %08x %v", crc, err)
+	}
+	crc, n, err = d.FileCRC32(ctx, "/roms/game.sfc", 3, 0)
+	if err != nil || n != uint32(len(data))-3 || crc != crc32.ChecksumIEEE(data[3:]) {
+		t.Fatalf("crc %08x n %d %v", crc, n, err)
 	}
 	_, _, err = d.FileCRC32(ctx, "/roms/game.sfc", 199_999, 2)
 	wantCode(t, err, codes.OutOfRange)

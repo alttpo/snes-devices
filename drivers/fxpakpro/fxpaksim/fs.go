@@ -16,7 +16,12 @@ const (
 	frInvName = 6
 	frDenied  = 7
 	frExist   = 8
+
+	frInvalidParameter = 19
 )
+
+// fileOffAt is where GET/PUT+EXT carry their offset (sd2snes+'s FILEOFF)
+const fileOffAt = 248
 
 // ClusterBytes and TotalClusters describe the simulated card.
 const (
@@ -200,10 +205,10 @@ func (c *conn) getFile(cmd []byte) error {
 	if fr == 0 {
 		data = n.data
 		if ext {
-			off := binary.BigEndian.Uint32(cmd[8:12])
+			off := binary.BigEndian.Uint32(cmd[fileOffAt : fileOffAt+4])
 			length := binary.BigEndian.Uint32(cmd[252:256])
 			if off > uint32(len(data)) {
-				st = stBadArgument
+				st = frInvalidParameter
 				data = nil
 			} else {
 				data = data[off:]
@@ -234,7 +239,7 @@ func (c *conn) putFile(cmd []byte) error {
 	size := int(binary.BigEndian.Uint32(cmd[252:256]))
 	off := 0
 	if ext {
-		off = int(binary.BigEndian.Uint32(cmd[8:12]))
+		off = int(binary.BigEndian.Uint32(cmd[fileOffAt : fileOffAt+4]))
 	}
 
 	d.mu.Lock()
@@ -248,9 +253,9 @@ func (c *conn) putFile(cmd []byte) error {
 		case f != nil && f.attr&1 != 0:
 			st = frDenied
 		case f == nil && off > 0:
-			st = stBadArgument
+			st = frInvalidParameter
 		case f != nil && off > len(f.data):
-			st = stBadArgument
+			st = frInvalidParameter
 		case f == nil:
 			f = &node{attr: 0x20}
 			parent.children[name] = f
@@ -347,24 +352,6 @@ func (c *conn) fsCommand(cmd []byte) error {
 			binary.BigEndian.PutUint32(r[24:], TotalClusters-fs.usedClusters(fs.root))
 		}
 
-	case opCRC32:
-		off := binary.BigEndian.Uint32(cmd[8:12])
-		crc := binary.BigEndian.Uint32(cmd[12:16])
-		length := binary.BigEndian.Uint32(cmd[252:256])
-		n, fr := fs.lookup(p)
-		if fr == 0 && n.dir {
-			fr = frNoFile
-		}
-		switch {
-		case fr != 0:
-			r[5] = fr
-		case length > MaxCRC || uint64(off)+uint64(length) > uint64(len(n.data)):
-			r[5] = stBadArgument
-		default:
-			crc = crc32.Update(crc, crc32.IEEETable, n.data[off:off+length])
-			binary.BigEndian.PutUint32(r[6:], crc)
-		}
-
 	case opTRUNCATE:
 		size := binary.BigEndian.Uint32(cmd[252:256])
 		n, fr := fs.lookup(p)
@@ -451,4 +438,75 @@ func (fs *filesystem) usedClusters(n *node) (c uint32) {
 		c += fs.usedClusters(ch)
 	}
 	return
+}
+
+// crcCommand is $10 CRC: the sizes and CRC-32s of up to 16 files, with a
+// resume point when CRCBudget bytes are hashed (sd2snes+'s layout).
+func (c *conn) crcCommand(cmd []byte) error {
+	d := c.d
+	r := response(stOK)
+	off := binary.BigEndian.Uint32(cmd[8:12])
+	reg := uint32(0xFFFFFFFF)
+	if off != 0 {
+		reg = binary.BigEndian.Uint32(cmd[12:16])
+	}
+	length := binary.BigEndian.Uint32(cmd[252:256])
+	budget := CRCBudget
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	rest := cmd[256:512]
+	n := 0
+	for n < 16 {
+		z := 0
+		for z < len(rest) && rest[z] != 0 {
+			z++
+		}
+		if z == 0 || z == len(rest) {
+			break
+		}
+		if n > 0 && budget <= 0 {
+			break
+		}
+		p := string(rest[:z])
+		e := r[16+12*n : 28+12*n]
+		st := byte(1)
+		if f, fr := d.fs.lookup(p); strings.HasPrefix(p, "/") && fr == 0 && !f.dir {
+			size := uint32(len(f.data))
+			stop := size
+			if n == 0 && length != 0 && off <= size && length < size-off {
+				stop = off + length
+			}
+			st = 0
+			if off > size {
+				st = 2
+			}
+			for st == 0 && off < stop {
+				if budget <= 0 {
+					r[7] = 1
+					binary.BigEndian.PutUint32(r[8:], off)
+					binary.BigEndian.PutUint32(r[12:], reg)
+					break
+				}
+				k := min(stop-off, uint32(budget))
+				// the register is zlib's before the final inversion
+				reg = ^crc32.Update(^reg, crc32.IEEETable, f.data[off:off+k])
+				off += k
+				budget -= int(k)
+			}
+			if r[7] == 1 {
+				break
+			}
+			if st == 0 {
+				binary.BigEndian.PutUint32(e[4:], size)
+				binary.BigEndian.PutUint32(e[8:], ^reg)
+			}
+		}
+		e[0] = st
+		n++
+		rest = rest[z+1:]
+		off, reg = 0, 0xFFFFFFFF
+	}
+	r[6] = byte(n)
+	return c.send(r)
 }

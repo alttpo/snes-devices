@@ -173,27 +173,47 @@ func (d *Device) crc32(ctx context.Context, p string, offset, length uint32) (cr
 		return 0, 0, d.NonFatalError(devices.WithCode(codes.OutOfRange, fmt.Errorf("crc32: %d bytes from %d run past the end of the file (%d bytes)", length, offset, st.Size)))
 	}
 
-	maxCRC := d.ext.maxCRC
-	if maxCRC == 0 {
-		maxCRC = 65536
+	if length == 0 {
+		return 0, 0, nil
 	}
-	for n < length {
-		k := min(length-n, maxCRC)
-		sb := newCommand(OpCRC32, SpaceFILE, FlagNONE)
+
+	// $10 CRC (sd2snes+'s layout): the device reads for about 100 ms per
+	// command and says where to resume. The register starts fresh at offset:
+	// $FFFFFFFF is zlib's initial register.
+	off, reg := offset, uint32(0xFFFFFFFF)
+	for {
+		sb := newCommand(OpCRC, SpaceFILE, FlagNONE)
 		if err = putPath(sb, p); err != nil {
 			return 0, 0, d.NonFatalError(err)
 		}
-		binary.BigEndian.PutUint32(sb[8:], offset+n)
-		binary.BigEndian.PutUint32(sb[12:], crc)
-		binary.BigEndian.PutUint32(sb[252:], k)
+		binary.BigEndian.PutUint32(sb[8:], off)
+		binary.BigEndian.PutUint32(sb[12:], reg)
+		binary.BigEndian.PutUint32(sb[252:], length-(off-offset))
 		var rsp []byte
 		if rsp, err = d.simpleCommand(ctx, "crc32", sb); err != nil {
 			return 0, 0, err
 		}
-		crc = binary.BigEndian.Uint32(rsp[6:10])
-		n += k
+		switch {
+		case rsp[6] >= 1:
+			e := rsp[16:28]
+			switch e[0] {
+			case 0:
+				return binary.BigEndian.Uint32(e[8:12]), length, nil
+			case 1:
+				return 0, 0, d.NonFatalError(devices.WithCode(codes.NotFound, fmt.Errorf("crc32: %s could not be opened", p)))
+			default:
+				return 0, 0, d.NonFatalError(fmt.Errorf("crc32: reading %s failed", p))
+			}
+		case rsp[7] == 1:
+			next := binary.BigEndian.Uint32(rsp[8:12])
+			if next <= off || next-offset > length {
+				return 0, 0, d.FatalError(fmt.Errorf("crc32: the device resumes at %d after %d", next, off))
+			}
+			off, reg = next, binary.BigEndian.Uint32(rsp[12:16])
+		default:
+			return 0, 0, d.FatalError(fmt.Errorf("crc32: the device finished no path and none in part"))
+		}
 	}
-	return
 }
 
 func (d *Device) ReadFile(ctx context.Context, p string, offset, length uint32, w io.Writer, sizeReceived devices.SizeReceivedFunc, progress devices.ProgressReportFunc) (n uint32, err error) {
@@ -204,7 +224,7 @@ func (d *Device) ReadFile(ctx context.Context, p string, offset, length uint32, 
 	if err = putPath(sb, p); err != nil {
 		return 0, d.NonFatalError(err)
 	}
-	binary.BigEndian.PutUint32(sb[8:], offset)
+	binary.BigEndian.PutUint32(sb[fileOffAt:], offset)
 	binary.BigEndian.PutUint32(sb[252:], length)
 
 	ctx, unlock, err := d.lockOp(ctx, "read file")
@@ -228,7 +248,7 @@ func (d *Device) ReadFile(ctx context.Context, p string, offset, length uint32, 
 		}
 		if st := rsp[5]; st != 0 {
 			// with an error, no data blocks follow
-			if st == statusBadArgument {
+			if st == statusInvalidParameter {
 				return 0, d.NonFatalError(devices.WithCode(codes.OutOfRange, fmt.Errorf("read file: offset %d is past the end of the file", offset)))
 			}
 			return 0, d.statusError("read file", st)
@@ -338,7 +358,7 @@ func (d *Device) putExt(ctx context.Context, p string, offset, size uint32, r io
 	if err = putPath(sb, p); err != nil {
 		return 0, d.NonFatalError(err)
 	}
-	binary.BigEndian.PutUint32(sb[8:], offset)
+	binary.BigEndian.PutUint32(sb[fileOffAt:], offset)
 	binary.BigEndian.PutUint32(sb[252:], size)
 
 	return transact(d, ctx, "write file", func(ctx context.Context, t *txn) (n uint32, err error) {
@@ -364,7 +384,7 @@ func (d *Device) putExt(ctx context.Context, p string, offset, size uint32, r io
 					return 0, d.FatalError(err)
 				}
 			}
-			if st == statusBadArgument {
+			if st == statusInvalidParameter {
 				return 0, d.NonFatalError(devices.WithCode(codes.OutOfRange, fmt.Errorf("write file: offset %d is past the end of the file", offset)))
 			}
 			return 0, d.statusError("write file", st)

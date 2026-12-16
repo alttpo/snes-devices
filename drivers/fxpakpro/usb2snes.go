@@ -23,8 +23,8 @@ const (
 	OpRESPONSE
 
 	// USB protocol extensions (sd2snes README.USB-Extensions.md):
-	OpSTAT opcode = iota
-	OpCRC32
+	OpCRC opcode = iota // sd2snes+'s CRC (its src/filecrc.h), with an optional length
+	OpSTAT
 	OpTRUNCATE
 	OpSETINFO
 	OpSRAM

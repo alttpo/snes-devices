@@ -129,6 +129,19 @@ func runDeviceSuite(t *testing.T, d *Device, scratch, counter uint32) {
 	if n, err := d.GetFile(ctx, dir+"/a.bin", &buf, nil, nil); err != nil || n != uint32(len(data)) || !bytes.Equal(buf.Bytes(), data) {
 		t.Fatalf("GetFile %d %v", n, err)
 	}
+	// a range CRC across the device's per-command budget, and a verified write in the middle
+	if crc, _, err := d.FileCRC32(ctx, dir+"/a.bin", 7, 250_000); err != nil || crc != crc32.ChecksumIEEE(data[7:250_007]) {
+		t.Fatalf("crc %08x %v", crc, err)
+	}
+	patch := bytes.Repeat([]byte{0xA5}, 5000)
+	if res, err := d.WriteFile(ctx, devices.WriteFileRequest{Path: dir + "/a.bin", Offset: 100_000, Size: uint32(len(patch)), Verify: true},
+		bytes.NewReader(patch), nil); err != nil || !res.Verified {
+		t.Fatalf("%+v %v", res, err)
+	}
+	copy(data[100_000:], patch)
+	if crc, n, err := d.FileCRC32(ctx, dir+"/a.bin", 0, 0); err != nil || n != uint32(len(data)) || crc != crc32.ChecksumIEEE(data) {
+		t.Fatalf("crc %08x n %d %v", crc, n, err)
+	}
 	if err = d.TruncateFile(ctx, dir+"/a.bin", 1000); err != nil {
 		t.Fatal(err)
 	}

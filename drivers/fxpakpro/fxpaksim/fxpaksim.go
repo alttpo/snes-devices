@@ -31,8 +31,11 @@ const NTSCFrameRate = 21477272.727 / 357366
 const (
 	MaxWatchers = 16
 	MaxRegions  = 256
-	MaxCRC      = 65536
 )
+
+// CRCBudget is how many bytes one $10 CRC command hashes before it returns
+// a resume point; the firmware reads for about 100 ms instead.
+const CRCBudget = 65536
 
 const (
 	opGET = iota
@@ -51,8 +54,8 @@ const (
 	opSTREAM
 	opTIME
 	opRESPONSE
+	opCRC // sd2snes+'s CRC (its src/filecrc.h), with this firmware's length
 	opSTAT
-	opCRC32
 	opTRUNCATE
 	opSETINFO
 	opSRAM
@@ -110,6 +113,15 @@ type Device struct {
 
 	// ROM is the name INFO reports.
 	ROM string
+
+	// NoExtInfo makes INFO ignore the EXT flag, as firmware without the
+	// extensions does: INFO+EXT then gets a plain INFO.
+	NoExtInfo bool
+
+	// ExtInfoRecords1 and ExtInfoRecords2 are written into the INFO+EXT
+	// reply's record areas, area 1 after the $01 record, as other firmware's
+	// records would be (tag, len, payload each; 0s end an area).
+	ExtInfoRecords1, ExtInfoRecords2 []byte
 
 	closed chan struct{}
 	wg     sync.WaitGroup
@@ -402,11 +414,20 @@ func (c *conn) command(cmd []byte) error {
 		binary.BigEndian.PutUint32(r[256:], 0x44000000)
 		copy(r[260:], "1.11.2-sim")
 		copy(r[324:], "fxpaksim")
-		binary.BigEndian.PutUint32(r[12:], 0xF)
-		r[388] = 1
-		r[389] = MaxWatchers
-		binary.BigEndian.PutUint16(r[390:], MaxRegions)
-		binary.BigEndian.PutUint32(r[392:], MaxCRC)
+		if flags&flagEXT != 0 && !d.NoExtInfo {
+			// INFO+EXT: the marker, capabilities and limits
+			clear(r[16:252])
+			copy(r[16:], "USBA-EXT")
+			r[24], r[25] = 0x01, 8
+			binary.BigEndian.PutUint32(r[26:], 0xF)
+			r[30] = 1
+			r[31] = MaxWatchers
+			binary.BigEndian.PutUint16(r[32:], MaxRegions)
+			d.mu.Lock()
+			copy(r[34:252], d.ExtInfoRecords1)
+			copy(r[388:512], d.ExtInfoRecords2)
+			d.mu.Unlock()
+		}
 		return c.send(r)
 
 	case opVGET:
@@ -479,7 +500,10 @@ func (c *conn) command(cmd []byte) error {
 		d.mu.Unlock()
 		return nil
 
-	case opMKDIR, opRM, opMV, opSTAT, opCRC32, opTRUNCATE, opSETINFO:
+	case opCRC:
+		return c.crcCommand(cmd)
+
+	case opMKDIR, opRM, opMV, opSTAT, opTRUNCATE, opSETINFO:
 		return c.fsCommand(cmd)
 
 	case opBOOT, opRESET, opMENU_RESET:

@@ -39,7 +39,6 @@ func (d *Device) FetchFields(ctx context.Context, fields ...sni.Field) (values [
 
 type infoResult struct {
 	version, device, rom string
-	ext                  extInfo
 }
 
 func (d *Device) info(ctx context.Context) (version, device, rom string, err error) {
@@ -105,9 +104,30 @@ func (d *Device) infoIO(ctx context.Context, _ *txn) (r infoResult, err error) {
 	deviceB := sb[260+64 : 260+64+64]
 	r.device = string(deviceB[:clen(deviceB)])
 
-	r.ext = parseExtInfo(sb)
-
 	return
+}
+
+// extInfo asks the firmware for its extensions with INFO+EXT.
+func (d *Device) extInfo(ctx context.Context) (e extInfo, err error) {
+	ctx, unlock, err := d.lockOp(ctx, "ext info")
+	if err != nil {
+		return
+	}
+	defer unlock()
+
+	return transact(d, ctx, "ext info", func(ctx context.Context, _ *txn) (e extInfo, err error) {
+		if err = sendSerialChunked(ctx, d.f, 512, newExtInfoCommand()); err != nil {
+			return e, d.FatalError(err)
+		}
+		rsp, err := d.recvResponse(ctx, "ext info", make([]byte, 512))
+		if err != nil {
+			return
+		}
+		if ec := rsp[5]; ec != 0 {
+			return e, d.NonFatalError(fmt.Errorf("ext info: %w", fxpakproError(ec)))
+		}
+		return parseExtInfo(rsp), nil
+	})
 }
 
 func clen(n []byte) int {
