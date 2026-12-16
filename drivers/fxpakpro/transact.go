@@ -119,7 +119,7 @@ func (d *Device) unlockOp() {
 		d.watch.failAll(err)
 		if devices.IsFatal(err) {
 			// the stream is in an unknown state; closing the port is the way
-			// back (README.USB-Extensions.md section 9.1)
+			// back (README.USB-Extensions.md section 11.1)
 			d.f.abandon()
 		}
 	}

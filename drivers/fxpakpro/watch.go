@@ -33,9 +33,10 @@ import (
 const watchBuffer = 32
 
 type watchKey struct {
-	counter uint32
-	bits    uint8
-	phase   uint8
+	counter   uint32 // FxPakPro address: $01xxxxxx is the CMD space
+	bits      uint8
+	phase     uint8
+	readSpace space // the space of the reads: SpaceSNES or SpaceCMD
 }
 
 func (k watchKey) less(o watchKey) bool {
@@ -45,14 +46,17 @@ func (k watchKey) less(o watchKey) bool {
 	if k.bits != o.bits {
 		return k.bits < o.bits
 	}
-	return k.phase < o.phase
+	if k.phase != o.phase {
+		return k.phase < o.phase
+	}
+	return k.readSpace < o.readSpace
 }
 
 // watchSub is one running WatchMemory.
 type watchSub struct {
 	key   watchKey
 	reads []devices.MemoryReadResponse // addresses; Data is nil
-	addrs []uint32                     // device address of each read
+	addrs []uint32                     // device address of each read, within key.readSpace
 	sizes []int
 
 	events  chan watchEvent
@@ -280,15 +284,15 @@ func newWatchSub(mw devices.MemoryWatch) (*watchSub, error) {
 	if err != nil {
 		return nil, invalidArgument("counter address: %v", err)
 	}
-	if counter > 0xFFFFFF {
-		return nil, invalidArgument("counter address $%X is not in the SNES space", counter)
+	if _, a, ok := watchSpace(counter, 1); !ok {
+		return nil, invalidArgument("counter address $%X is not in the SNES or CMD space", a)
 	}
 	sub := &watchSub{
-		key:    watchKey{counter: counter, bits: mw.CounterBits, phase: mw.CounterPhase},
+		key:    watchKey{counter: counter, bits: mw.CounterBits, phase: mw.CounterPhase, readSpace: SpaceSNES},
 		events: make(chan watchEvent, watchBuffer),
 		done:   make(chan struct{}),
 	}
-	for _, r := range mw.Reads {
+	for i, r := range mw.Reads {
 		addr, err := mapping.TranslateAddress(r.RequestAddress, sni.AddressSpace_FxPakPro)
 		if err != nil {
 			return nil, invalidArgument("read address: %v", err)
@@ -296,10 +300,16 @@ func newWatchSub(mw devices.MemoryWatch) (*watchSub, error) {
 		if r.Size <= 0 {
 			return nil, invalidArgument("read of $%X has size %d", r.RequestAddress.Address, r.Size)
 		}
-		if addr > 0xFFFFFF || addr+uint32(r.Size)-1 > 0xFFFFFF {
-			return nil, invalidArgument("read of $%X+%d is not in the SNES space", r.RequestAddress.Address, r.Size)
+		sp, a, ok := watchSpace(addr, r.Size)
+		if !ok {
+			return nil, invalidArgument("read of $%X+%d is not in the SNES or CMD space", r.RequestAddress.Address, r.Size)
 		}
-		sub.addrs = append(sub.addrs, addr)
+		// a device watcher reads its regions in one space
+		if i > 0 && sp != sub.key.readSpace {
+			return nil, invalidArgument("a watch's reads must all be in the SNES space or all in the CMD space")
+		}
+		sub.key.readSpace = sp
+		sub.addrs = append(sub.addrs, a)
 		sub.sizes = append(sub.sizes, r.Size)
 		sub.reads = append(sub.reads, devices.MemoryReadResponse{
 			RequestAddress: r.RequestAddress,
@@ -311,6 +321,18 @@ func newWatchSub(mw devices.MemoryWatch) (*watchSub, error) {
 		})
 	}
 	return sub, nil
+}
+
+// watchSpace splits an FxPakPro address ($01xxxxxx: CMD space) into the
+// protocol space and the address within it, and checks that size bytes from
+// it fit that space: $FFFFFF for SNES, $FFFF for CMD.
+func watchSpace(addr uint32, size int) (sp space, a uint32, ok bool) {
+	ss, a := splitSpace(addr)
+	sp, limit := SpaceSNES, uint64(0xFFFFFF)
+	if ss == spaceCMD {
+		sp, limit = SpaceCMD, 0xFFFF
+	}
+	return sp, a, uint64(a)+uint64(size)-1 <= limit
 }
 
 func (d *Device) WatchInfo(ctx context.Context) (devices.WatchInfo, error) {

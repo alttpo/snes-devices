@@ -19,7 +19,7 @@ import (
 )
 
 func (d *Device) StatFile(ctx context.Context, p string, freeSpace bool) (st devices.FileStat, err error) {
-	if !d.ext.has(extCapFilesystem) {
+	if !d.ext.has(extCapStat) || (freeSpace && !d.ext.has(extCapStatVolume)) {
 		return st, d.unsupported("stat")
 	}
 	ctx, unlock, err := d.lockOp(ctx, "stat")
@@ -57,7 +57,7 @@ func (d *Device) stat(ctx context.Context, p string, freeSpace bool) (st devices
 }
 
 func (d *Device) MoveFile(ctx context.Context, p, newPath string, replace bool) error {
-	if !d.ext.has(extCapFileEXT) {
+	if !d.ext.has(extCapMove) {
 		return d.unsupported("move")
 	}
 	ctx, unlock, err := d.lockOp(ctx, "move")
@@ -91,7 +91,7 @@ func (d *Device) move(ctx context.Context, p, newPath string, replace bool) erro
 }
 
 func (d *Device) SetFileInfo(ctx context.Context, p string, info devices.SetFileInfo) error {
-	if !d.ext.has(extCapFilesystem) {
+	if !d.ext.has(extCapSetInfo) {
 		return d.unsupported("set file info")
 	}
 	if info.AttrMask&^0x27 != 0 {
@@ -121,7 +121,7 @@ func (d *Device) SetFileInfo(ctx context.Context, p string, info devices.SetFile
 }
 
 func (d *Device) TruncateFile(ctx context.Context, p string, size uint32) error {
-	if !d.ext.has(extCapFilesystem) {
+	if !d.ext.has(extCapTruncate) {
 		return d.unsupported("truncate")
 	}
 	ctx, unlock, err := d.lockOp(ctx, "truncate")
@@ -144,7 +144,7 @@ func (d *Device) truncate(ctx context.Context, p string, size uint32) error {
 }
 
 func (d *Device) FileCRC32(ctx context.Context, p string, offset, length uint32) (crc uint32, n uint32, err error) {
-	if !d.ext.has(extCapFilesystem) {
+	if !d.ext.has(extCapCRC) {
 		return 0, 0, d.unsupported("crc32")
 	}
 	ctx, unlock, err := d.lockOp(ctx, "crc32")
@@ -157,24 +157,33 @@ func (d *Device) FileCRC32(ctx context.Context, p string, offset, length uint32)
 
 // crc32 is FileCRC32 with the operation lock held.
 func (d *Device) crc32(ctx context.Context, p string, offset, length uint32) (crc uint32, n uint32, err error) {
-	st, err := d.stat(ctx, p, false)
-	if err != nil {
-		return
+	// toEnd: hash to the end of the file, with the command's length 0, which
+	// every $10 CRC understands; a range that stops short needs its length
+	toEnd := length == 0
+	if d.ext.has(extCapStat) {
+		// check the range first, for clearer errors
+		var st devices.FileStat
+		if st, err = d.stat(ctx, p, false); err != nil {
+			return
+		}
+		if st.IsDir() {
+			return 0, 0, d.NonFatalError(devices.WithCode(codes.NotFound, fmt.Errorf("crc32: %s is a folder", p)))
+		}
+		if offset > st.Size {
+			return 0, 0, d.NonFatalError(devices.WithCode(codes.OutOfRange, fmt.Errorf("crc32: offset %d is past the end of the file (%d bytes)", offset, st.Size)))
+		}
+		if length == 0 {
+			length = st.Size - offset
+		} else if uint64(offset)+uint64(length) > uint64(st.Size) {
+			return 0, 0, d.NonFatalError(devices.WithCode(codes.OutOfRange, fmt.Errorf("crc32: %d bytes from %d run past the end of the file (%d bytes)", length, offset, st.Size)))
+		}
+		if length == 0 {
+			return 0, 0, nil
+		}
+		toEnd = offset+length == st.Size
 	}
-	if st.IsDir() {
-		return 0, 0, d.NonFatalError(devices.WithCode(codes.NotFound, fmt.Errorf("crc32: %s is a folder", p)))
-	}
-	if offset > st.Size {
-		return 0, 0, d.NonFatalError(devices.WithCode(codes.OutOfRange, fmt.Errorf("crc32: offset %d is past the end of the file (%d bytes)", offset, st.Size)))
-	}
-	if length == 0 {
-		length = st.Size - offset
-	} else if uint64(offset)+uint64(length) > uint64(st.Size) {
-		return 0, 0, d.NonFatalError(devices.WithCode(codes.OutOfRange, fmt.Errorf("crc32: %d bytes from %d run past the end of the file (%d bytes)", length, offset, st.Size)))
-	}
-
-	if length == 0 {
-		return 0, 0, nil
+	if !toEnd && !d.ext.has(extCapCRCLength) {
+		return 0, 0, d.unsupported("crc32 of a range that stops before the end of the file")
 	}
 
 	// $10 CRC (sd2snes+'s layout): the device reads for about 100 ms per
@@ -188,7 +197,9 @@ func (d *Device) crc32(ctx context.Context, p string, offset, length uint32) (cr
 		}
 		binary.BigEndian.PutUint32(sb[8:], off)
 		binary.BigEndian.PutUint32(sb[12:], reg)
-		binary.BigEndian.PutUint32(sb[252:], length-(off-offset))
+		if !toEnd {
+			binary.BigEndian.PutUint32(sb[252:], length-(off-offset))
+		}
 		var rsp []byte
 		if rsp, err = d.simpleCommand(ctx, "crc32", sb); err != nil {
 			return 0, 0, err
@@ -198,15 +209,24 @@ func (d *Device) crc32(ctx context.Context, p string, offset, length uint32) (cr
 			e := rsp[16:28]
 			switch e[0] {
 			case 0:
-				return binary.BigEndian.Uint32(e[8:12]), length, nil
+				n = length
+				if toEnd {
+					// the file's size, as the device saw it
+					size := binary.BigEndian.Uint32(e[4:8])
+					if size < offset {
+						return 0, 0, d.FatalError(fmt.Errorf("crc32: the device hashed from %d of a %d-byte file", offset, size))
+					}
+					n = size - offset
+				}
+				return binary.BigEndian.Uint32(e[8:12]), n, nil
 			case 1:
 				return 0, 0, d.NonFatalError(devices.WithCode(codes.NotFound, fmt.Errorf("crc32: %s could not be opened", p)))
 			default:
-				return 0, 0, d.NonFatalError(fmt.Errorf("crc32: reading %s failed", p))
+				return 0, 0, d.NonFatalError(fmt.Errorf("crc32: reading %s failed, or offset %d is past its end", p, offset))
 			}
 		case rsp[7] == 1:
 			next := binary.BigEndian.Uint32(rsp[8:12])
-			if next <= off || next-offset > length {
+			if next <= off || (!toEnd && next-offset > length) {
 				return 0, 0, d.FatalError(fmt.Errorf("crc32: the device resumes at %d after %d", next, off))
 			}
 			off, reg = next, binary.BigEndian.Uint32(rsp[12:16])
@@ -217,7 +237,7 @@ func (d *Device) crc32(ctx context.Context, p string, offset, length uint32) (cr
 }
 
 func (d *Device) ReadFile(ctx context.Context, p string, offset, length uint32, w io.Writer, sizeReceived devices.SizeReceivedFunc, progress devices.ProgressReportFunc) (n uint32, err error) {
-	if !d.ext.has(extCapFileEXT) {
+	if !d.ext.has(extCapFileOff) || (length != 0 && !d.ext.has(extCapFileLen)) {
 		return 0, d.unsupported("read file")
 	}
 	sb := newCommand(OpGET, SpaceFILE, FlagEXT)
@@ -288,7 +308,7 @@ func (d *Device) ReadFile(ctx context.Context, p string, offset, length uint32, 
 }
 
 func (d *Device) WriteFile(ctx context.Context, req devices.WriteFileRequest, r io.Reader, progress devices.ProgressReportFunc) (res devices.WriteFileResult, err error) {
-	if !d.ext.has(extCapFilesystem | extCapFileEXT) {
+	if !d.ext.has(extCapFileOff) {
 		return res, d.unsupported("write file")
 	}
 	if req.Truncate && req.Offset != 0 {
@@ -296,6 +316,11 @@ func (d *Device) WriteFile(ctx context.Context, req devices.WriteFileRequest, r 
 	}
 	if req.Atomic && !req.Truncate {
 		return res, d.NonFatalError(invalidArgument("write file: atomic needs truncate"))
+	}
+	if (req.Truncate && !d.ext.has(extCapStat|extCapTruncate)) ||
+		(req.Atomic && !d.ext.has(extCapMove)) ||
+		(req.Verify && !d.ext.has(extCapCRC)) {
+		return res, d.unsupported("write file")
 	}
 
 	ctx, unlock, err := d.lockOp(ctx, "write file")
@@ -378,7 +403,7 @@ func (d *Device) putExt(ctx context.Context, p string, offset, size uint32, r io
 		}
 		if st := rsp[5]; st != 0 {
 			// the device expects the data blocks anyway, and discards them
-			// (README.USB-Extensions.md section 5.2)
+			// (README.USB-Extensions.md section 6.2)
 			if size > 0 {
 				if _, err = sendSerialProgress(ctx, d.f, 512, size, zeroReader{}, nil); err != nil {
 					return 0, d.FatalError(err)

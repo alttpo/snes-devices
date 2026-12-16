@@ -273,7 +273,7 @@ func (c *conn) putFile(cmd []byte) error {
 		return err
 	}
 	if st != 0 {
-		// discarded (section 5.2)
+		// discarded (section 6.2)
 		return nil
 	}
 	d.mu.Lock()

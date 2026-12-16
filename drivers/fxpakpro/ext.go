@@ -7,7 +7,6 @@ package fxpakpro
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync"
@@ -16,24 +15,38 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
-// ext_caps bits (INFO+EXT bytes 24-27)
+// ext_caps bits (INFO+EXT record $01; README.USB-Extensions.md section 4.1).
+// Bits 0-4 are features sd2snes+ also has.
 const (
-	extCapFilesystem uint32 = 1 << iota // $10-$13
-	extCapFileEXT                       // EXT on GET, PUT and MV in the file space
-	extCapSRAM                          // $14
-	extCapWatch                         // $15-$18
+	extCapCRC        uint64 = 1 << iota // $10 CRC
+	extCapCRCLength                     // $10 CRC: length at 252
+	extCapCRCKey                        // $10 CRC: sd2snes+'s key mode
+	extCapFileOff                       // GET+EXT and PUT+EXT in the file space: offset at 248
+	extCapFileLen                       // GET+EXT: a non-zero length is a maximum
+	extCapMove                          // MV+EXT
+	extCapStat                          // $11 STAT
+	extCapStatVolume                    // $11 STAT+EXT: volume size and free space
+	extCapTruncate                      // $12 TRUNCATE
+	extCapSetInfo                       // $13 SETINFO
+	extCapSRAM                          // $14 SRAM
+	extCapWatch                         // $15-$18 watch sessions
+	extCapBreak                         // BREAK resets command state
 )
 
-// extInfo is what the firmware's INFO response says about the extensions.
+// extCapsFilesystemExt is what the FilesystemExt capability needs.
+const extCapsFilesystemExt = extCapCRC | extCapCRCLength | extCapFileOff | extCapFileLen |
+	extCapMove | extCapStat | extCapStatVolume | extCapTruncate | extCapSetInfo
+
+// extInfo is what the firmware's INFO+EXT reply says about the extensions.
 // The zero value is firmware without them.
 type extInfo struct {
-	caps        uint32
+	caps        uint64
 	version     uint8
 	maxWatchers int
 	maxRegions  int
 }
 
-func (e extInfo) has(cap uint32) bool { return e.caps&cap == cap }
+func (e extInfo) has(cap uint64) bool { return e.caps&cap == cap }
 
 // extInfoMark is at bytes 16-23 of the reply to INFO+EXT. Firmware without
 // the extensions ignores EXT on INFO and sends a plain INFO, whose bytes
@@ -44,8 +57,14 @@ const extInfoMark = "USBA-EXT"
 // (README.USB-Extensions.md section 4.1).
 var extInfoAreas = [2][2]int{{24, 252}, {388, 512}}
 
-// extTagUSBExt is the record of the USB extensions: caps and limits.
-const extTagUSBExt = 0x01
+// INFO+EXT record tags. Each holds an unsigned big-endian integer, 1 to 8
+// bytes wide.
+const (
+	extTagCaps        = 0x01
+	extTagVersion     = 0x02
+	extTagMaxWatchers = 0x03
+	extTagMaxRegions  = 0x04
+)
 
 // extInfoRecords calls f with each record's tag and payload, area 1 then
 // area 2. Tag 0 ends an area; a record that would run past its area's end
@@ -75,15 +94,37 @@ func parseExtInfo(rsp []byte) (e extInfo) {
 		return extInfo{}
 	}
 	extInfoRecords(rsp, func(tag byte, p []byte) {
-		// a longer payload has fields of a later version; a shorter one is unusable
-		if tag == extTagUSBExt && len(p) >= 8 {
-			e.caps = binary.BigEndian.Uint32(p[0:4])
-			e.version = p[4]
-			e.maxWatchers = int(p[5])
-			e.maxRegions = int(binary.BigEndian.Uint16(p[6:8]))
+		v, ok := extRecordInt(p)
+		if !ok {
+			return
+		}
+		switch tag {
+		case extTagCaps:
+			e.caps = v
+		case extTagVersion:
+			e.version = uint8(min(v, 0xFF))
+		case extTagMaxWatchers:
+			e.maxWatchers = int(min(v, 1<<16))
+		case extTagMaxRegions:
+			e.maxRegions = int(min(v, 1<<16))
 		}
 	})
+	// watch sessions are unusable without their limits
+	if e.maxWatchers == 0 || e.maxRegions == 0 {
+		e.caps &^= extCapWatch
+	}
 	return
+}
+
+// extRecordInt reads an integer record's payload: big-endian, 1 to 8 bytes.
+func extRecordInt(p []byte) (v uint64, ok bool) {
+	if len(p) < 1 || len(p) > 8 {
+		return 0, false
+	}
+	for _, b := range p {
+		v = v<<8 | uint64(b)
+	}
+	return v, true
 }
 
 // knownExt remembers, by port name, the extensions each port's firmware has,
@@ -91,7 +132,7 @@ func parseExtInfo(rsp []byte) (e extInfo) {
 var knownExt sync.Map // string -> extInfo
 
 // frameBudget is about how many bytes per 60 Hz frame an FXPAK Pro can send
-// (README.USB-Extensions.md section 7.2: 540 KB/s measured).
+// (README.USB-Extensions.md section 5.1: 540 KB/s measured).
 const frameBudget = 9 * 1024
 
 // Status codes of the extension opcodes, besides FatFs FRESULT values $01-$13.

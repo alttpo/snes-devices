@@ -33,6 +33,10 @@ const (
 	MaxRegions  = 256
 )
 
+// Caps is the ext_caps the simulator reports by default: everything but
+// sd2snes+'s CRC key mode and BREAK.
+const Caps = 0xFFB
+
 // CRCBudget is how many bytes one $10 CRC command hashes before it returns
 // a resume point; the firmware reads for about 100 ms instead.
 const CRCBudget = 65536
@@ -118,9 +122,15 @@ type Device struct {
 	// extensions does: INFO+EXT then gets a plain INFO.
 	NoExtInfo bool
 
+	// ExtInfoOnly, if set, replaces the INFO+EXT reply's own records: area
+	// 1 holds only these, as a firmware that implements part of the
+	// extensions would send. The simulator still executes every opcode.
+	ExtInfoOnly []byte
+
 	// ExtInfoRecords1 and ExtInfoRecords2 are written into the INFO+EXT
-	// reply's record areas, area 1 after the $01 record, as other firmware's
-	// records would be (tag, len, payload each; 0s end an area).
+	// reply's record areas, area 1 after the simulator's own records, as
+	// other firmware's records would be (tag, len, payload each; 0s end an
+	// area).
 	ExtInfoRecords1, ExtInfoRecords2 []byte
 
 	closed chan struct{}
@@ -276,7 +286,7 @@ func (d *Device) acceptLoop() {
 		c.serve()
 		d.mu.Lock()
 		d.conn = nil
-		// closing the port clears the override (section 6)
+		// closing the port clears the override (section 11.1)
 		d.autoSave = b2u(d.config)
 		d.mu.Unlock()
 	}
@@ -415,16 +425,19 @@ func (c *conn) command(cmd []byte) error {
 		copy(r[260:], "1.11.2-sim")
 		copy(r[324:], "fxpaksim")
 		if flags&flagEXT != 0 && !d.NoExtInfo {
-			// INFO+EXT: the marker, capabilities and limits
+			// INFO+EXT: the marker, then a record per value: caps,
+			// version, limits
 			clear(r[16:252])
 			copy(r[16:], "USBA-EXT")
-			r[24], r[25] = 0x01, 8
-			binary.BigEndian.PutUint32(r[26:], 0xF)
-			r[30] = 1
-			r[31] = MaxWatchers
-			binary.BigEndian.PutUint16(r[32:], MaxRegions)
+			rec := []byte{0x01, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 1, 1, 0x03, 1, MaxWatchers, 0x04, 2, 0, 0}
+			binary.BigEndian.PutUint64(rec[2:], Caps)
+			binary.BigEndian.PutUint16(rec[18:], MaxRegions)
 			d.mu.Lock()
-			copy(r[34:252], d.ExtInfoRecords1)
+			if d.ExtInfoOnly != nil {
+				rec = d.ExtInfoOnly
+			}
+			rec = append(rec[:len(rec):len(rec)], d.ExtInfoRecords1...)
+			copy(r[24:252], rec)
 			copy(r[388:512], d.ExtInfoRecords2)
 			d.mu.Unlock()
 		}
@@ -519,7 +532,7 @@ func (c *conn) command(cmd []byte) error {
 		return c.watch(cmd)
 
 	case opWATCH_GET, opWATCH_PUT, opWATCH_END:
-		// outside a session (section 8.5)
+		// outside a session (section 5.7)
 		return c.send(response(stNotAvailable))
 	}
 	if flags&flagNORESP != 0 {

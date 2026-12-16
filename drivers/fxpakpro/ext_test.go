@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"hash/crc32"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -88,11 +89,17 @@ func TestExt_infoPlain(t *testing.T) {
 	}
 }
 
-// INFO+EXT records: unknown tags are skipped, area 2 is read, a longer $01
-// parses, and records that do not fit their area are ignored.
+// INFO+EXT records: one per value; unknown tags are skipped, area 2 is
+// read, integers of any width 1-8 parse, and records that do not fit their
+// area are ignored.
 func TestExt_infoRecords(t *testing.T) {
-	usb := []byte{0x01, 8, 0, 0, 0, 0x1F, 1, 16, 1, 0}
-	want := extInfo{caps: 0x1F, version: 1, maxWatchers: 16, maxRegions: 256}
+	usb := []byte{
+		0x01, 8, 0, 0, 0, 0, 0, 0, 0x1F, 0xFB,
+		0x02, 1, 1,
+		0x03, 1, 16,
+		0x04, 2, 1, 0,
+	}
+	want := extInfo{caps: 0x1FFB, version: 1, maxWatchers: 16, maxRegions: 256}
 	reply := func(area1, area2 []byte) []byte {
 		r := make([]byte, 512)
 		copy(r, "USBA\x0f")
@@ -107,9 +114,10 @@ func TestExt_infoRecords(t *testing.T) {
 		}
 		return
 	}
-	longer := cat([]byte{0x01, 12}, usb[2:], []byte{9, 9, 9, 9})
 	overrun := []byte{0x42, 250} // runs past the end of area 1
 	tail := make([]byte, 124-6)  // fills area 2 up to 6 bytes before its end
+	// caps only: CRC and FILEOFF, as a fork with part of the extensions
+	crcOnly := []byte{0x01, 1, 0x09}
 
 	for _, tc := range []struct {
 		name         string
@@ -117,10 +125,16 @@ func TestExt_infoRecords(t *testing.T) {
 		want         extInfo
 	}{
 		{"first", usb, nil, want},
+		{"reversed", cat(usb[16:], usb[13:16], usb[10:13], usb[:10]), nil, want},
 		{"after unknown tags", cat([]byte{0x42, 3, 1, 2, 3, 0x80, 0}, usb), nil, want},
 		{"in area 2", []byte{0x42, 1, 7}, usb, want},
-		{"longer payload", longer, nil, want},
-		{"shorter payload", []byte{0x01, 4, 0, 0, 0, 0x1F}, nil, extInfo{}},
+		{"split across areas", usb[:13], usb[13:], want},
+		{"narrow and wide integers", []byte{0x01, 2, 0x1F, 0xFB, 0x02, 4, 0, 0, 0, 1, 0x03, 8, 0, 0, 0, 0, 0, 0, 0, 16, 0x04, 3, 0, 1, 0},
+			nil, want},
+		{"caps only", crcOnly, nil, extInfo{caps: 0x09}},
+		{"watch without limits", []byte{0x01, 2, 0x08, 0x01}, nil, extInfo{caps: 0x01}},
+		{"empty and too wide records", cat([]byte{0x01, 0, 0x02, 9, 0, 0, 0, 0, 0, 0, 0, 0, 1}, usb[13:]), nil,
+			extInfo{maxWatchers: 16, maxRegions: 256}},
 		{"after a record past the area end", cat(overrun), nil, extInfo{}},
 		{"area 2 after an overrun in area 1", overrun, usb, want},
 		{"past the end of area 2", nil, cat([]byte{0x42, byte(len(tail) - 2)}, tail[2:], usb), extInfo{}},
@@ -145,14 +159,91 @@ func TestExt_infoRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = d.Close() })
-	if d.ext.caps != 0xF || d.ext.maxWatchers != 16 || d.ext.maxRegions != 256 {
+	if d.ext != (extInfo{caps: fxpaksim.Caps, version: 1, maxWatchers: 16, maxRegions: 256}) {
 		t.Fatalf("ext %+v", d.ext)
+	}
+}
+
+// A firmware that reports only some of the extensions: $10 CRC and FILEOFF,
+// as sd2snes+ would if it answered INFO+EXT. The driver uses those and
+// refuses the rest, though the simulator would execute them.
+func TestExt_partialCaps(t *testing.T) {
+	sim, err := fxpaksim.Listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sim.Close() })
+	sim.ExtInfoOnly = []byte{0x01, 1, byte(extCapCRC | extCapFileOff)}
+	d, err := openTCPDevice(sim.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	ctx := ctxT(t)
+
+	data := make([]byte, 150_000)
+	for i := range data {
+		data[i] = byte(i * 13)
+	}
+	if err = sim.WriteFile("/a.bin", data); err != nil {
+		t.Fatal(err)
+	}
+
+	// CRC to the end of the file needs no length
+	crc, n, err := d.FileCRC32(ctx, "/a.bin", 0, 0)
+	if err != nil || n != uint32(len(data)) || crc != crc32.ChecksumIEEE(data) {
+		t.Fatalf("whole: %08x %d %v", crc, n, err)
+	}
+	crc, n, err = d.FileCRC32(ctx, "/a.bin", 100, 0)
+	if err != nil || n != uint32(len(data)-100) || crc != crc32.ChecksumIEEE(data[100:]) {
+		t.Fatalf("tail: %08x %d %v", crc, n, err)
+	}
+	_, _, err = d.FileCRC32(ctx, "/a.bin", 0, 10)
+	wantCode(t, err, codes.Unimplemented)
+
+	// GET+EXT from an offset to the end; a length needs FILELEN
+	var buf bytes.Buffer
+	if n, err = d.ReadFile(ctx, "/a.bin", 1000, 0, &buf, nil, nil); err != nil || !bytes.Equal(buf.Bytes(), data[1000:]) {
+		t.Fatalf("read: %d %v", n, err)
+	}
+	_, err = d.ReadFile(ctx, "/a.bin", 1000, 10, &buf, nil, nil)
+	wantCode(t, err, codes.Unimplemented)
+
+	// PUT+EXT; truncating, renaming and a verify of a short range are not there
+	part := []byte("patch")
+	if _, err = d.WriteFile(ctx, devices.WriteFileRequest{Path: "/a.bin", Offset: 10, Size: uint32(len(part))}, bytes.NewReader(part), nil); err != nil {
+		t.Fatal(err)
+	}
+	copy(data[10:], part)
+	if got, _ := sim.ReadFile("/a.bin"); !bytes.Equal(got, data) {
+		t.Fatal("file contents differ")
+	}
+	for _, req := range []devices.WriteFileRequest{
+		{Path: "/b.bin", Size: 5, Truncate: true},
+		{Path: "/b.bin", Size: 5, Truncate: true, Atomic: true},
+		{Path: "/a.bin", Offset: 10, Size: 5, Verify: true},
+	} {
+		_, err = d.WriteFile(ctx, req, bytes.NewReader(part), nil)
+		wantCode(t, err, codes.Unimplemented)
+	}
+
+	_, err = d.StatFile(ctx, "/a.bin", false)
+	wantCode(t, err, codes.Unimplemented)
+	wantCode(t, d.MoveFile(ctx, "/a.bin", "/c.bin", false), codes.Unimplemented)
+	wantCode(t, d.TruncateFile(ctx, "/a.bin", 0), codes.Unimplemented)
+	_, err = d.WatchInfo(ctx)
+	wantCode(t, err, codes.Unimplemented)
+	for _, c := range capabilitiesFor(d.ext, true) {
+		switch c {
+		case sni.DeviceCapability_WatchMemory, sni.DeviceCapability_SRAMControl, sni.DeviceCapability_FilesystemExt:
+			t.Fatalf("CRC-only firmware gets %v", c)
+		}
 	}
 }
 
 func TestExt_info(t *testing.T) {
 	_, d := newSim(t)
-	if d.ext.caps != 0xF || d.ext.maxWatchers != 16 || d.ext.maxRegions != 256 {
+	if d.ext != (extInfo{caps: fxpaksim.Caps, version: 1, maxWatchers: 16, maxRegions: 256}) {
 		t.Fatalf("ext %+v", d.ext)
 	}
 	wi, err := d.WatchInfo(ctxT(t))
@@ -578,10 +669,63 @@ func TestExt_watchSkipsAndLimits(t *testing.T) {
 	err = d.WatchMemory(ctxT(t), devices.MemoryWatch{Counter: fx(counterAddr), Reads: []devices.MemoryReadRequest{{RequestAddress: fx(0x100000), Size: 256 * 256}}},
 		func(devices.MemoryWatchEvent) error { return nil })
 	wantCode(t, err, codes.ResourceExhausted)
-	err = d.WatchMemory(ctxT(t), devices.MemoryWatch{Counter: fx(counterAddr), Reads: []devices.MemoryReadRequest{{RequestAddress: fx(0x01002C00), Size: 1}}},
-		func(devices.MemoryWatchEvent) error { return nil })
-	wantCode(t, err, codes.InvalidArgument)
 	a.stop(t)
+}
+
+// A watcher can fire on a byte of the CMD space and read WRAM, or fire on
+// WRAM and read the CMD space.
+func TestExt_watchCMD(t *testing.T) {
+	sim, d := newSim(t)
+	sim.SetCounter(counterAddr)
+	ctx := ctxT(t)
+	sim.Write(0xF50300, []byte{1, 2, 3, 4})
+
+	// fires when $2C00 becomes 0 (k = 8, n = 0)
+	a := startWatch(t, d, devices.MemoryWatch{Counter: fx(0x01002C00), CounterBits: 8, Reads: []devices.MemoryReadRequest{
+		{RequestAddress: fx(0xF50300), Size: 4},
+	}})
+	// fires on every frame (k = 0)
+	b := startWatch(t, d, devices.MemoryWatch{Counter: fx(counterAddr), Reads: []devices.MemoryReadRequest{
+		{RequestAddress: fx(0x01002C10), Size: 3},
+	}})
+	waitSession(t, sim, 2)
+	if _, counters, _ := sim.WatchSession(); !slices.Contains(counters, 0x01002C00) || !slices.Contains(counters, counterAddr) {
+		t.Fatalf("counters %x", counters)
+	}
+
+	// set $2C00 as a host arming code would; then the SNES clears it
+	if _, err := d.MultiWriteMemory(ctx, devices.MemoryWriteRequest{RequestAddress: fx(0x01002C10), Data: []byte{7, 8, 9}},
+		devices.MemoryWriteRequest{RequestAddress: fx(0x01002C00), Data: []byte{0x42}}); err != nil {
+		t.Fatal(err)
+	}
+	sim.Frame(nil)
+	if e := b.next(t); len(e.Responses) != 1 || !bytes.Equal(e.Responses[0].Data, []byte{7, 8, 9}) {
+		t.Fatalf("event b %+v", e)
+	}
+	if _, err := d.MultiWriteMemory(ctx, devices.MemoryWriteRequest{RequestAddress: fx(0x01002C00), Data: []byte{0}}); err != nil {
+		t.Fatal(err)
+	}
+	sim.Frame(nil)
+	if e := a.next(t); e.Counter != 0 || e.Skipped != 0 || len(e.Responses) != 1 || !bytes.Equal(e.Responses[0].Data, []byte{1, 2, 3, 4}) {
+		t.Fatalf("event a %+v", e)
+	}
+	select {
+	case e := <-a.events:
+		t.Fatalf("a fired on $42 too: %+v", e)
+	default:
+	}
+
+	// one watch reads one space; the CMD space ends at $FFFF
+	for _, w := range []devices.MemoryWatch{
+		{Counter: fx(counterAddr), Reads: []devices.MemoryReadRequest{{RequestAddress: fx(0x01002C00), Size: 1}, {RequestAddress: fx(0xF50000), Size: 1}}},
+		{Counter: fx(0x01010000)},
+		{Counter: fx(counterAddr), Reads: []devices.MemoryReadRequest{{RequestAddress: fx(0x0100FFFF), Size: 2}}},
+	} {
+		err := d.WatchMemory(ctx, w, func(devices.MemoryWatchEvent) error { return nil })
+		wantCode(t, err, codes.InvalidArgument)
+	}
+	a.stop(t)
+	b.stop(t)
 }
 
 func TestExt_watchDeviceLost(t *testing.T) {

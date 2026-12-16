@@ -98,7 +98,7 @@ func capabilitiesFor(e extInfo, known bool) (caps []sni.DeviceCapability) {
 				continue
 			}
 		case sni.DeviceCapability_FilesystemExt:
-			if known && !e.has(extCapFilesystem|extCapFileEXT) {
+			if known && !e.has(extCapsFilesystemExt) {
 				continue
 			}
 		}

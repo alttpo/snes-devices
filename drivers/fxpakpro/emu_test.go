@@ -74,7 +74,7 @@ func runDeviceSuite(t *testing.T, d *Device, scratch, counter uint32) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	if d.ext.caps&0xF != 0xF {
+	if !d.ext.has(extCapsFilesystemExt | extCapSRAM | extCapWatch) {
 		t.Fatalf("ext %+v", d.ext)
 	}
 

@@ -9,7 +9,7 @@ package fxpakpro
 //
 // The driver always opens packed sessions ($15 with EXT) and sends $16-$18 as
 // 64-byte commands when they fit, which is what makes a round trip as fast as
-// a VGET (section 8.2.1).
+// a VGET (README.USB-Extensions.md section 5.4).
 //
 // d.sess is only read or changed inside a transaction, that is while holding
 // d.port, so it never changes under a command. A legacy command (transact)
@@ -84,6 +84,9 @@ type session struct {
 // debugEvents also traces each event record (60 or more a second).
 var debugEvents = os.Getenv("FXPAK_TRACE_EVENTS") != ""
 
+// watcherEntrySize is the size of a $15 WATCH watcher entry.
+const watcherEntrySize = 8
+
 // errSessionLost is the cause when the session ends without a $02 record.
 var errSessionLost = errors.New("watch session lost")
 
@@ -95,17 +98,19 @@ func (d *Device) openSession(ctx context.Context, layout *watchLayout) (*session
 
 	// the command stream: header, watcher entries, region entries
 	n := layout.regions
-	stream := make([]byte, 10, 10+6*len(layout.groups)+4*n)
+	stream := make([]byte, 10, 10+watcherEntrySize*len(layout.groups)+4*n)
 	copy(stream, "USBA")
 	stream[4] = byte(OpWATCH)
 	stream[5] = byte(SpaceSNES)
 	stream[6] = byte(FlagEXT | FlagDATA64B)
 	stream[7] = byte(len(layout.groups))
 	binary.BigEndian.PutUint16(stream[8:], uint16(n))
+	// watcher entry: b_space, b_addr u24, k, n, r_space, R
 	for _, g := range layout.groups {
+		bs, b, _ := watchSpace(g.key.counter, 1)
 		stream = append(stream,
-			byte(g.key.counter>>16), byte(g.key.counter>>8), byte(g.key.counter),
-			g.key.bits, g.key.phase, byte(len(g.regions)))
+			byte(bs), byte(b>>16), byte(b>>8), byte(b),
+			g.key.bits, g.key.phase, byte(g.key.readSpace), byte(len(g.regions)))
 	}
 	for _, g := range layout.groups {
 		for _, r := range g.regions {
@@ -117,7 +122,7 @@ func (d *Device) openSession(ctx context.Context, layout *watchLayout) (*session
 
 	tracef("$15: %d watchers, %d regions, %d stream bytes\n", len(layout.groups), n, len(stream))
 	for i, g := range layout.groups {
-		tracef("$15: watcher %d: counter $%06X k=%d n=%d total %d: %s\n", i, g.key.counter, g.key.bits, g.key.phase, g.total, regionsString(g.regions))
+		tracef("$15: watcher %d: counter $%06X k=%d n=%d space %d total %d: %s\n", i, g.key.counter, g.key.bits, g.key.phase, g.key.readSpace, g.total, regionsString(g.regions))
 	}
 	cmd := make([]byte, 512)
 	copy(cmd, stream)
@@ -158,7 +163,7 @@ func (s *session) run() {
 	s.err = err
 	if err != nil {
 		// The stream is out of step or the port is gone; only reopening the
-		// port gets the device back (section 9.1).
+		// port gets the device back (section 11.1).
 		ferr := s.d.FatalError(fmt.Errorf("%w: %v", errSessionLost, err))
 		s.d.watch.failAll(ferr)
 		s.d.f.abandon()

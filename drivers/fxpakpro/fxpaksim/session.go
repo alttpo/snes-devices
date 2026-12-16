@@ -24,7 +24,9 @@ func parseRegion(b []byte) region {
 }
 
 type watcher struct {
+	bSpace  uint8 // spaceSNES or spaceCMD
 	bAddr   uint32
+	rSpace  uint8 // the regions' space
 	mask    uint8
 	n       uint8
 	regions []region
@@ -41,7 +43,8 @@ type session struct {
 }
 
 // WatchSession reports whether a watch session is open, and its watchers'
-// counter addresses and region counts.
+// counter addresses and region counts. A counter in the CMD space is
+// reported as $01xxxxxx, the driver's FxPakPro address.
 func (d *Device) WatchSession() (open bool, counters []uint32, regions []int) {
 	d.mu.Lock()
 	c := d.conn
@@ -55,7 +58,11 @@ func (d *Device) WatchSession() (open bool, counters []uint32, regions []int) {
 		return
 	}
 	for _, w := range c.sess.watchers {
-		counters = append(counters, w.bAddr)
+		a := w.bAddr
+		if w.bSpace == spaceCMD {
+			a |= 0x01_000000
+		}
+		counters = append(counters, a)
 		regions = append(regions, len(w.regions))
 	}
 	return true, counters, regions
@@ -80,7 +87,7 @@ func (c *conn) watch(cmd []byte) error {
 	W := int(cmd[7])
 	N := int(binary.BigEndian.Uint16(cmd[8:10]))
 	stream := cmd
-	if L := 10 + 6*W + 4*N; L > 512 {
+	if L := 10 + 8*W + 4*N; L > 512 {
 		rest, err := c.readBlocks(L-512, blockSize(cmd[6]))
 		if err != nil {
 			return err
@@ -93,18 +100,25 @@ func (c *conn) watch(cmd []byte) error {
 		return bad()
 	}
 	s := &session{packed: cmd[6]&flagEXT != 0, B: blockSize(cmd[6])}
-	p := 10 + 6*W
+	p := 10 + 8*W
 	sum := 0
 	for i := 0; i < W; i++ {
-		e := stream[10+6*i:]
-		k, n, R := e[3], e[4], int(e[5])
+		// b_space, b_addr u24, k, n, r_space, R
+		e := stream[10+8*i:]
+		k, n, R := e[4], e[5], int(e[7])
 		if k > 8 || int(n) >= 1<<k {
 			return bad()
 		}
 		w := &watcher{
-			bAddr: uint32(e[0])<<16 | uint32(e[1])<<8 | uint32(e[2]),
-			mask:  uint8(1<<k - 1),
-			n:     n,
+			bSpace: e[0],
+			bAddr:  uint32(e[1])<<16 | uint32(e[2])<<8 | uint32(e[3]),
+			rSpace: e[6],
+			mask:   uint8(1<<k - 1),
+			n:      n,
+		}
+		if (w.bSpace != spaceSNES && w.bSpace != spaceCMD) || !inSpace(w.bSpace, region{addr: w.bAddr, size: 1}) ||
+			(w.rSpace != spaceSNES && w.rSpace != spaceCMD) {
+			return bad()
 		}
 		sum += R
 		if sum > N {
@@ -113,7 +127,7 @@ func (c *conn) watch(cmd []byte) error {
 		for j := 0; j < R; j++ {
 			r := parseRegion(stream[p:])
 			p += 4
-			if r.addr+uint32(r.size) > 1<<24 {
+			if !inSpace(w.rSpace, r) {
 				return bad()
 			}
 			w.regions = append(w.regions, r)
@@ -128,7 +142,7 @@ func (c *conn) watch(cmd []byte) error {
 	defer c.smu.Unlock()
 	d.mu.Lock()
 	for _, w := range s.watchers {
-		w.last = d.mem[w.bAddr]
+		w.last = d.space(w.bSpace)[w.bAddr]
 	}
 	d.stats.Sessions++
 	d.mu.Unlock()
@@ -139,7 +153,7 @@ func (c *conn) watch(cmd []byte) error {
 	return nil
 }
 
-// evaluate runs the watchers once (section 7.1).
+// evaluate runs the watchers once (section 5.1).
 func (c *conn) evaluate() {
 	c.smu.Lock()
 	defer c.smu.Unlock()
@@ -150,7 +164,7 @@ func (c *conn) evaluate() {
 	d := c.d
 	for i, w := range s.watchers {
 		d.mu.Lock()
-		b := d.mem[w.bAddr]
+		b := d.space(w.bSpace)[w.bAddr]
 		d.mu.Unlock()
 		if b == w.last {
 			continue
@@ -172,7 +186,7 @@ func (c *conn) evaluate() {
 		rec := []byte{recEvent, byte(i), b, w.skipped}
 		d.mu.Lock()
 		for _, r := range w.regions {
-			rec = append(rec, d.mem[r.addr:r.addr+uint32(r.size)]...)
+			rec = append(rec, d.space(w.rSpace)[r.addr:r.addr+uint32(r.size)]...)
 		}
 		d.stats.Events++
 		d.mu.Unlock()
@@ -183,7 +197,7 @@ func (c *conn) evaluate() {
 	}
 }
 
-// sessionCommand handles a command inside a session (section 8.5).
+// sessionCommand handles a command inside a session (section 5.7).
 func (c *conn) sessionCommand(cmd []byte) error {
 	d := c.d
 	op, sp, flags := cmd[4], cmd[5], cmd[6]
