@@ -49,10 +49,11 @@ func TestDevice_snfmSequence_autoCloseable(t *testing.T) {
 	t.Logf("putFileVerifyAfterWrite=%v, size=%d, iterations=%d", verify, size, iterations)
 
 	d := openAutoCloseableDevice(t)
-	defer d.Close()
+	t.Cleanup(func() { d.Close() })
 
 	ctx := context.Background()
-	parents := []string{"unittest-snfm", "unittest-snfm/sub"}
+	top := newTestDir(t, d, "snfmac")
+	parents := []string{top + "/snfm", top + "/snfm/sub"}
 	dir := parents[len(parents)-1]
 	path := dir + "/snfm-test.bin"
 
@@ -64,10 +65,14 @@ func TestDevice_snfmSequence_autoCloseable(t *testing.T) {
 	expected := offsetPattern(size)
 
 	for i := 0; i < iterations; i++ {
-		// SNFM creates the folder and each parent first:
+		// SNFM creates the folder and each parent first (they exist from the
+		// second iteration on, so mkdir fails then, as it does for SNFM):
 		for _, p := range parents {
 			if err := d.MakeDirectory(ctx, p); err != nil {
-				t.Logf("[%d] mkdir(%s): %v (assuming it exists)", i, p, err)
+				if i == 0 {
+					t.Fatalf("mkdir(%s): %v", p, err)
+				}
+				t.Logf("[%d] mkdir(%s): %v (it exists)", i, p, err)
 			}
 		}
 

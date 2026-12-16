@@ -5,41 +5,36 @@ import (
 	"testing"
 )
 
+// TestDevice_rm removes files and folders from a tree it builds in a test
+// folder of its own: a folder that is not empty and a missing file must not
+// be removed, everything else must go.
 func TestDevice_rm(t *testing.T) {
 	d := openExactDevice(t)
-	defer d.Close()
+	t.Cleanup(func() { d.Close() }) // after the test folder is removed
+	ctx := context.Background()
+	r := testRand(t)
+	dir := newTestDir(t, d, "rm")
 
-	type args struct {
-		ctx  context.Context
-		path string
+	for _, p := range []string{dir + "/sub", dir + "/sub/deeper"} {
+		if err := d.mkdir(ctx, p); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
 	}
-	tests := []struct {
-		name    string
-		args    args
-		wantErr bool
-	}{
-		{
-			name: "rm /unittest/sub",
-			args: args{
-				ctx:  context.Background(),
-				path: "unittest/sub",
-			},
-			wantErr: false,
-		},
-		{
-			name: "rm /unittest",
-			args: args{
-				ctx:  context.Background(),
-				path: "unittest",
-			},
-			wantErr: false,
-		},
+	putChecked(t, d, dir+"/sub/a.bin", randBytes(r, 1+r.IntN(2000)))
+	putChecked(t, d, dir+"/b.bin", randBytes(r, 1+r.IntN(2000)))
+
+	if err := d.rm(ctx, dir+"/sub"); err == nil {
+		t.Fatalf("rm of a folder that is not empty succeeded")
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if err := d.rm(tt.args.ctx, tt.args.path); (err != nil) != tt.wantErr {
-				t.Errorf("rm() error = %v, wantErr %v", err, tt.wantErr)
-			}
-		})
+	if err := d.rm(ctx, dir+"/nope.bin"); err == nil {
+		t.Fatalf("rm of a missing file succeeded")
+	}
+	for _, p := range []string{dir + "/sub/a.bin", dir + "/sub/deeper", dir + "/sub", dir + "/b.bin"} {
+		if err := d.rm(ctx, p); err != nil {
+			t.Fatalf("rm %s: %v", p, err)
+		}
+	}
+	if got := listing(t, d, dir); len(got) != 0 {
+		t.Fatalf("ls %s after removing everything: %v", dir, got)
 	}
 }

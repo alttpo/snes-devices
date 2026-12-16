@@ -3,145 +3,52 @@ package fxpakpro
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"testing"
 )
 
+// DoNotTestDevice_getFile_bug uploads an empty file twice and reads it back:
+// disabled, since an empty file has been seen to upset the firmware's GET.
 func DoNotTestDevice_getFile_bug(t *testing.T) {
 	d := openExactDevice(t)
-	defer d.Close()
-
+	t.Cleanup(func() { d.Close() }) // after the test folder is removed
 	ctx := context.Background()
-	{
-		n, err := d.PutFile(ctx, "romloader/Super Metroid (JU).sfc", 0, bytes.NewReader(nil), nil)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		_ = n
-	}
-	{
-		n, err := d.PutFile(ctx, "romloader/Super Metroid (JU).sfc", 0, bytes.NewReader(nil), nil)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		_ = n
-	}
+	path := newTestDir(t, d, "getempty") + "/empty.sfc"
 
-	type args struct {
-		path string
+	for i := 0; i < 2; i++ {
+		if _, err := d.PutFile(ctx, path, 0, bytes.NewReader(nil), nil); err != nil {
+			t.Fatal(err)
+		}
 	}
-	tests := []struct {
-		name         string
-		args         args
-		wantW        string
-		wantReceived uint32
-		wantErr      bool
-	}{
-		{
-			name: "[0]romloader/Super Metroid (JU).sfc",
-			args: args{
-				path: "romloader/Super Metroid (JU).sfc",
-			},
-			wantW:        "",
-			wantReceived: 0,
-			wantErr:      false,
-		},
-		{
-			name: "[1]romloader/Super Metroid (JU).sfc",
-			args: args{
-				path: "romloader/Super Metroid (JU).sfc",
-			},
-			wantW:        "",
-			wantReceived: 0,
-			wantErr:      false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			w := &bytes.Buffer{}
-			gotReceived, err := d.getFile(ctx, tt.args.path, w, nil, nil)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("getFile() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-			if gotW := w.String(); gotW != tt.wantW {
-				t.Errorf("getFile() gotW = %v, want %v", gotW, tt.wantW)
-			}
-			if gotReceived != tt.wantReceived {
-				t.Errorf("getFile() gotReceived = %v, want %v", gotReceived, tt.wantReceived)
-			}
-		})
+	for i := 0; i < 2; i++ {
+		var w bytes.Buffer
+		n, err := d.getFile(ctx, path, &w, nil, nil)
+		if err != nil || n != 0 || w.Len() != 0 {
+			t.Fatalf("[%d] getFile: %d bytes, %d written, %v", i, n, w.Len(), err)
+		}
 	}
 }
 
+// TestDevice_getFile_oddSizes uploads files of sizes around the 512-byte block
+// and odd sizes, filled from the PRNG, and reads each back.
 func TestDevice_getFile_oddSizes(t *testing.T) {
 	d := openExactDevice(t)
-	defer d.Close()
-
-	const size1 = 1023
-	const size2 = 1024*17 + 599
+	t.Cleanup(func() { d.Close() }) // after the test folder is removed
 	ctx := context.Background()
-	{
-		n, err := d.PutFile(ctx, "unittest/test1.sfc", size1, bytes.NewReader(make([]byte, size1)), nil)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		_ = n
-	}
-	{
-		n, err := d.PutFile(ctx, "unittest/test2.sfc", size2, bytes.NewReader(make([]byte, size2)), nil)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		_ = n
-	}
+	r := testRand(t)
+	dir := newTestDir(t, d, "getfile")
 
-	type args struct {
-		path string
+	sizes := []int{1, 63, 64, 65, 511, 512, 513, 1023, 1024*17 + 599, 1 + r.IntN(70000)}
+	files := make([][]byte, len(sizes))
+	for i, size := range sizes {
+		files[i] = randBytes(r, size)
+		if _, err := d.PutFile(ctx, fmt.Sprintf("%s/test%d.sfc", dir, i), uint32(size), bytes.NewReader(files[i]), nil); err != nil {
+			t.Fatalf("put %d bytes: %v", size, err)
+		}
 	}
-	tests := []struct {
-		name         string
-		args         args
-		wantWLen     int
-		wantReceived uint32
-		wantErr      bool
-	}{
-		{
-			name: "test1.sfc",
-			args: args{
-				path: "unittest/test1.sfc",
-			},
-			wantWLen:     size1,
-			wantReceived: size1,
-			wantErr:      false,
-		},
-		{
-			name: "test2.sfc",
-			args: args{
-				path: "unittest/test2.sfc",
-			},
-			wantWLen:     size2,
-			wantReceived: size2,
-			wantErr:      false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			w := &bytes.Buffer{}
-			gotReceived, err := d.getFile(ctx, tt.args.path, w, nil, nil)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("getFile() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-			if gotWLen := w.Len(); gotWLen != tt.wantWLen {
-				t.Errorf("getFile() gotWLen = %v, want %v", gotWLen, tt.wantWLen)
-			}
-			if gotReceived != tt.wantReceived {
-				t.Errorf("getFile() gotReceived = %v, want %v", gotReceived, tt.wantReceived)
-			}
+	for i, size := range sizes {
+		t.Run(fmt.Sprintf("%d", size), func(t *testing.T) {
+			checkFile(t, d, fmt.Sprintf("%s/test%d.sfc", dir, i), files[i])
 		})
 	}
 }

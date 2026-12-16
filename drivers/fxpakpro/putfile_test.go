@@ -13,77 +13,42 @@ import (
 	"time"
 )
 
-type patternReader struct {
-	size uint32
-	offs uint32
-}
+// shortReader hands out its data at most 63 bytes per Read, to exercise the
+// upload's handling of short reads.
+type shortReader struct{ b []byte }
 
-func (r *patternReader) Read(d []byte) (n int, err error) {
-	n = 0
-	for i := range d {
-		if r.offs >= r.size {
-			err = io.EOF
-			return
-		}
-		d[i] = byte(r.offs)
-
-		r.offs++
-		n++
-		if n >= 63 {
-			return
-		}
+func (r *shortReader) Read(p []byte) (int, error) {
+	if len(r.b) == 0 {
+		return 0, io.EOF
 	}
-
-	return
+	n := copy(p[:min(len(p), 63)], r.b)
+	r.b = r.b[n:]
+	return n, nil
 }
 
+// TestDevice_putFile uploads files of sizes either side of the 512-byte block,
+// filled from the PRNG, into a test folder of its own, checks that the next
+// command works at once, and reads each file back. The data comes in short
+// reads (shortReader).
 func TestDevice_putFile(t *testing.T) {
 	d := openExactDevice(t)
-	defer d.Close()
-
+	t.Cleanup(func() { d.Close() }) // after the test folder is removed
 	ctx := context.Background()
-	type args struct {
-		path string
-		size uint32
-	}
-	tests := []struct {
-		name    string
-		args    args
-		wantErr bool
-	}{
-		{
-			name: "511.sfc",
-			args: args{
-				path: "unittest/test1.sfc",
-				size: 511,
-			},
-			wantErr: false,
-		},
-		{
-			name: "513.sfc",
-			args: args{
-				path: "unittest/test2.sfc",
-				size: 513,
-			},
-			wantErr: false,
-		},
-	}
+	r := testRand(t)
+	dir := newTestDir(t, d, "putfile")
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			r := &patternReader{size: tt.args.size}
-			n, err := d.putFile(ctx, tt.args.path, tt.args.size, r, nil)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("putFile() error = %v, wantErr %v", err, tt.wantErr)
-				return
+	for _, size := range []int{511, 513} {
+		t.Run(fmt.Sprintf("%d.sfc", size), func(t *testing.T) {
+			path := fmt.Sprintf("%s/%d.sfc", dir, size)
+			data := randBytes(r, size)
+			if _, err := d.putFile(ctx, path, uint32(size), &shortReader{data}, nil); err != nil {
+				t.Fatalf("putFile: %v", err)
 			}
-			_ = n
-
 			// make sure a second command works immediately after transfer:
-			_, _, _, err = d.info(ctx)
-			if err != nil {
-				t.Errorf("info() after putFile() failed: %v", err)
+			if _, _, _, err := d.info(ctx); err != nil {
+				t.Fatalf("info() after putFile() failed: %v", err)
 			}
+			checkFile(t, d, path, data)
 		})
 	}
 }
@@ -93,7 +58,6 @@ func TestDevice_putFile(t *testing.T) {
 // SNES_DEVICES_DEBUG=1 is set. The working theory was that debug logging slows the host
 // down enough to stop it from outrunning the device.
 
-const largeTestDir = "unittest-large"
 const largeTestSize = 4 * 1024 * 1024
 
 // offsetPattern fills a buffer with a deterministic pattern where each 4-byte
@@ -130,48 +94,16 @@ func describeMismatch(actual, expected []byte) string {
 	return "contents match"
 }
 
-// openLargeTestDir opens the device and ensures the scratch folder exists off
-// the root of the SD card, cleaning up its contents when the test ends. The
-// device is opened once and reused for every iteration: the fxpakpro firmware
-// cannot tear down and re-establish a USB session, so reconnecting per
-// iteration would wedge it before we reached the condition we are hunting for.
-func openLargeTestDir(t *testing.T) (*Device, context.Context) {
+// openLargeTestDir opens the device and makes a test folder of its own,
+// removed with its contents when the test ends. The device is opened once and
+// reused for every iteration: the fxpakpro firmware cannot tear down and
+// re-establish a USB session, so reconnecting per iteration would wedge it
+// before we reached the condition we are hunting for.
+func openLargeTestDir(t *testing.T) (*Device, context.Context, string) {
 	d := openExactDevice(t)
-	// runs last, after the cleanup registered below:
+	// runs last, after the folder's cleanup:
 	t.Cleanup(func() { d.Close() })
-
-	ctx := context.Background()
-
-	// mkdir fails with error code 1 if the folder already exists, so fall back
-	// to listing it to tell "already there" apart from a real failure:
-	if err := d.mkdir(ctx, largeTestDir); err != nil {
-		if _, lserr := d.listFiles(ctx, largeTestDir); lserr != nil {
-			t.Fatalf("mkdir(%s): %v (and it does not already exist: %v)", largeTestDir, err, lserr)
-		}
-	}
-
-	t.Cleanup(func() {
-		// best-effort; the device may be wedged by the time we get here:
-		files, err := d.listFiles(context.Background(), largeTestDir)
-		if err != nil {
-			t.Logf("cleanup: ls(%s): %v", largeTestDir, err)
-			return
-		}
-		for _, f := range files {
-			if f.Name == "." || f.Name == ".." {
-				continue
-			}
-			p := largeTestDir + "/" + f.Name
-			if err := d.rm(context.Background(), p); err != nil {
-				t.Logf("cleanup: rm(%s): %v", p, err)
-			}
-		}
-		if err := d.rm(context.Background(), largeTestDir); err != nil {
-			t.Logf("cleanup: rm(%s): %v", largeTestDir, err)
-		}
-	})
-
-	return d, ctx
+	return d, context.Background(), newTestDir(t, d, "large")
 }
 
 // verifyFile reads path back off the device and compares it to expected.
@@ -231,11 +163,11 @@ func verifyFile(t *testing.T, d *Device, ctx context.Context, path string, expec
 func TestDevice_putFile_large(t *testing.T) {
 	const iterations = 5
 
-	d, ctx := openLargeTestDir(t)
+	d, ctx, dir := openLargeTestDir(t)
 	expected := offsetPattern(largeTestSize)
 
 	for i := 0; i < iterations; i++ {
-		path := fmt.Sprintf("%s/large%d.bin", largeTestDir, i)
+		path := fmt.Sprintf("%s/large%d.bin", dir, i)
 
 		// match what services/grpcimpl passes down from a gRPC PutFile: the
 		// whole payload in memory as a bytes.Reader and no progress callback.
@@ -312,12 +244,12 @@ func putFileWriteSize(t *testing.T, d *Device, ctx context.Context, path string,
 // transfer is device-bound: USB NAK flow control is pacing the host, and
 // host-side pacing changes nothing on the wire.
 func TestDevice_putFile_writeSizes(t *testing.T) {
-	d, ctx := openLargeTestDir(t)
+	d, ctx, dir := openLargeTestDir(t)
 	expected := offsetPattern(largeTestSize)
 
 	for _, writeSize := range []int{512, 4096, 16384, 65536} {
 		t.Run(fmt.Sprintf("write%d", writeSize), func(t *testing.T) {
-			path := fmt.Sprintf("%s/ws%d.bin", largeTestDir, writeSize)
+			path := fmt.Sprintf("%s/ws%d.bin", dir, writeSize)
 
 			start := time.Now()
 			putFileWriteSize(t, d, ctx, path, expected, writeSize)
@@ -339,9 +271,8 @@ func TestDevice_putFile_writeSizes(t *testing.T) {
 // context deadline if the caller set one.
 func TestDevice_putFile_overwrite(t *testing.T) {
 	const iterations = 4
-	const path = largeTestDir + "/overwrite.bin"
-
-	d, ctx := openLargeTestDir(t)
+	d, ctx, dir := openLargeTestDir(t)
+	path := dir + "/overwrite.bin"
 	expected := offsetPattern(largeTestSize)
 
 	for i := 0; i < iterations; i++ {

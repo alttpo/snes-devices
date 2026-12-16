@@ -3,6 +3,8 @@ package fxpakpro
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"math/rand/v2"
 	"os"
 	"testing"
 	"time"
@@ -34,7 +36,10 @@ func TestDevice_putFile_closeWithoutDrain(t *testing.T) {
 	t.Logf("close mode: %q", mode)
 
 	const size = uint32(largeTestSize)
-	const path = "unittest-snfm/sub/drain-test.bin"
+	// a folder of its own, made fresh; the first connection is closed on
+	// purpose, so the reopened one removes it at the end
+	dir := fmt.Sprintf("/sdtest-drain-%08x", rand.Uint32())
+	path := dir + "/sub/drain-test.bin"
 
 	putFileVerifyAfterWrite = (mode == "info")
 	defer func() { putFileVerifyAfterWrite = true }()
@@ -44,11 +49,11 @@ func TestDevice_putFile_closeWithoutDrain(t *testing.T) {
 		d := openExactDevice(t)
 		ctx := context.Background()
 
-		if err := d.mkdir(ctx, "unittest-snfm"); err != nil {
-			t.Logf("mkdir: %v (assuming exists)", err)
-		}
-		if err := d.mkdir(ctx, "unittest-snfm/sub"); err != nil {
-			t.Logf("mkdir sub: %v (assuming exists)", err)
+		for _, p := range []string{dir, dir + "/sub"} {
+			if err := d.mkdir(ctx, p); err != nil {
+				d.Close()
+				t.Fatalf("mkdir %s: %v", p, err)
+			}
 		}
 
 		start := time.Now()
@@ -106,12 +111,15 @@ func TestDevice_putFile_closeWithoutDrain(t *testing.T) {
 	d2 := dev.(*Device)
 	defer d2.Close()
 	t.Logf("reopened and INFO succeeded in %v", time.Since(start))
+	defer func() {
+		if err := removeTree(context.Background(), d2, dir); err != nil {
+			t.Errorf("cleanup of %s: %v", dir, err)
+		}
+	}()
 
-	ctx := context.Background()
-	if _, err := d2.listFiles(ctx, "unittest-snfm/sub"); err != nil {
+	if _, err := d2.listFiles(context.Background(), dir+"/sub"); err != nil {
 		t.Fatalf("REPRODUCED: ls after reopen failed: %v", err)
 	}
-	if err := d2.rm(ctx, path); err != nil {
-		t.Logf("cleanup rm: %v", err)
-	}
+	// the upload landed whole
+	checkFile(t, d2, path, offsetPattern(size))
 }

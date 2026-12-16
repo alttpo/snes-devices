@@ -51,21 +51,10 @@ func TestDevice_freezeHunt(t *testing.T) {
 	}
 
 	d := openExactDevice(t)
-	defer d.Close()
+	t.Cleanup(func() { d.Close() }) // after the test folder is removed
 	ctx := context.Background()
-
-	const dir = "unittest-freeze"
-	if err := d.mkdir(ctx, dir); err != nil {
-		if _, lserr := d.listFiles(ctx, dir); lserr != nil {
-			t.Fatalf("mkdir(%s): %v (and it does not exist: %v)", dir, err, lserr)
-		}
-	}
+	dir := newTestDir(t, d, "freeze")
 	path := dir + "/freeze.bin"
-	t.Cleanup(func() {
-		if err := d.rm(context.Background(), path); err != nil {
-			t.Logf("cleanup: rm(%s): %v", path, err)
-		}
-	})
 
 	payload := filePattern(0x3c3c3c3c, size)
 	t.Logf("%d iterations of %d bytes, warning on any chunk over %v",

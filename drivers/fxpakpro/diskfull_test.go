@@ -42,15 +42,9 @@ func TestDevice_fillUntilFull(t *testing.T) {
 	}
 
 	d := openExactDevice(t)
-	defer d.Close()
+	t.Cleanup(func() { d.Close() }) // after the test folder is removed
 	ctx := context.Background()
-
-	const dir = "unittest-fill"
-	if err := d.mkdir(ctx, dir); err != nil {
-		if _, lserr := d.listFiles(ctx, dir); lserr != nil {
-			t.Fatalf("mkdir(%s): %v (and it does not exist: %v)", dir, err, lserr)
-		}
-	}
+	dir := newTestDir(t, d, "fill")
 
 	payload := filePattern(0xa5a5a5a5, size)
 	t.Logf("filling with %d byte files", size)

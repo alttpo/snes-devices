@@ -39,15 +39,9 @@ func TestDevice_repeatLargeTransfer(t *testing.T) {
 	}
 
 	d := openExactDevice(t)
-	defer d.Close()
+	t.Cleanup(func() { d.Close() }) // after the test folder is removed
 	ctx := context.Background()
-
-	const dir = "unittest-large-xfer"
-	if err := d.mkdir(ctx, dir); err != nil {
-		if _, lserr := d.listFiles(ctx, dir); lserr != nil {
-			t.Fatalf("mkdir(%s): %v (and it does not exist: %v)", dir, err, lserr)
-		}
-	}
+	dir := newTestDir(t, d, "xfer")
 
 	t.Logf("payload %d bytes (%.1f KiB), up to %d round trips",
 		size, float64(size)/1024.0, iterations)

@@ -46,7 +46,7 @@ func TestDevice_usbstatProbe(t *testing.T) {
 	}
 
 	d := openExactDevice(t)
-	defer d.Close()
+	t.Cleanup(func() { d.Close() }) // after any test folder is removed
 	ctx := context.Background()
 
 	if err := d.rm(ctx, "sd2snes/usbstat.txt"); err != nil {
@@ -64,10 +64,8 @@ func TestDevice_usbstatProbe(t *testing.T) {
 	case "put":
 		t.Logf("workload: one PutFile of %d bytes (%d data blocks)", size, size/512)
 		payload := filePattern(0x11223344, size)
-		if err := d.mkdir(ctx, "unittest"); err != nil {
-			t.Logf("mkdir: %v (assuming exists)", err)
-		}
-		if _, err := d.putFile(ctx, "unittest/usbstat-probe.bin", size,
+		dir := newTestDir(t, d, "usbstat")
+		if _, err := d.putFile(ctx, dir+"/usbstat-probe.bin", size,
 			bytes.NewReader(payload), nil); err != nil {
 			t.Fatalf("putFile: %v", err)
 		}

@@ -3,43 +3,41 @@ package fxpakpro
 import (
 	"context"
 	"testing"
+
+	"github.com/alttpo/snes-devices/protos/sni"
 )
 
+// TestDevice_mkdir makes nested folders in a test folder of its own, checks
+// that they are listed as folders, and that making one again fails.
 func TestDevice_mkdir(t *testing.T) {
 	d := openExactDevice(t)
-	defer d.Close()
+	t.Cleanup(func() { d.Close() }) // after the test folder is removed
+	ctx := context.Background()
+	dir := newTestDir(t, d, "mkdir")
 
-	type args struct {
-		ctx  context.Context
-		path string
+	for _, p := range []string{dir + "/a", dir + "/a/sub", dir + "/b"} {
+		if err := d.mkdir(ctx, p); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
 	}
-	tests := []struct {
-		name    string
-		args    args
-		wantErr bool
-	}{
-		{
-			name: "mkdir /unittest",
-			args: args{
-				ctx:  context.Background(),
-				path: "unittest",
-			},
-			wantErr: false,
-		},
-		{
-			name: "mkdir /unittest/sub",
-			args: args{
-				ctx:  context.Background(),
-				path: "unittest/sub",
-			},
-			wantErr: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if err := d.mkdir(tt.args.ctx, tt.args.path); (err != nil) != tt.wantErr {
-				t.Errorf("mkdir() error = %v, wantErr %v", err, tt.wantErr)
+	for path, want := range map[string][]string{dir: {"a", "b"}, dir + "/a": {"sub"}, dir + "/a/sub": nil} {
+		got := listing(t, d, path)
+		if len(got) != len(want) {
+			t.Errorf("ls %s: %d entries, want %v", path, len(got), want)
+		}
+		for _, name := range want {
+			if e, ok := got[name]; !ok || e.Type != sni.DirEntryType_Directory {
+				t.Errorf("ls %s: %q is %+v, want a folder", path, name, e)
 			}
-		})
+		}
+	}
+	if err := d.mkdir(ctx, dir+"/a"); err == nil {
+		t.Errorf("mkdir of an existing folder succeeded")
+	}
+	if err := d.mkdir(ctx, dir+"/missing/sub"); err == nil {
+		t.Errorf("mkdir in a missing folder succeeded")
+	}
+	if _, _, _, err := d.info(ctx); err != nil {
+		t.Fatalf("info after the failed mkdirs: %v", err)
 	}
 }

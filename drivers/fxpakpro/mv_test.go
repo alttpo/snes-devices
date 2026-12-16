@@ -1,50 +1,40 @@
 package fxpakpro
 
 import (
-	"bytes"
 	"context"
-	"path/filepath"
 	"testing"
 )
 
+// TestDevice_mv renames a file it uploads into a test folder of its own and
+// checks that the contents moved with the name; renaming onto an existing
+// file must fail and leave both files as they were.
 func TestDevice_mv(t *testing.T) {
 	d := openExactDevice(t)
-	defer d.Close()
+	t.Cleanup(func() { d.Close() }) // after the test folder is removed
+	ctx := context.Background()
+	r := testRand(t)
+	dir := newTestDir(t, d, "mv")
 
-	type args struct {
-		ctx         context.Context
-		path        string
-		newFilename string
-	}
-	tests := []struct {
-		name    string
-		args    args
-		wantErr bool
-	}{
-		{
-			name: "mv /unittest/test1 test2",
-			args: args{
-				ctx:         context.Background(),
-				path:        "unittest/test1",
-				newFilename: "test2",
-			},
-			wantErr: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if err := d.mkdir(tt.args.ctx, filepath.Dir(tt.args.path)); err != nil {
-				t.Logf("mkdir() error (ignored) = %v\n", err)
-			}
+	data := randBytes(r, 1+r.IntN(5000))
+	other := randBytes(r, 1+r.IntN(5000))
+	putChecked(t, d, dir+"/test1", data)
+	putChecked(t, d, dir+"/other", other)
 
-			if _, err := d.putFile(tt.args.ctx, tt.args.path, 1, bytes.NewReader([]byte{1}), nil); err != nil {
-				t.Errorf("putFile() error = %v", err)
-				return
-			}
-
-			if err := d.mv(tt.args.ctx, tt.args.path, tt.args.newFilename); (err != nil) != tt.wantErr {
-				t.Errorf("mv() error = %v, wantErr %v", err, tt.wantErr)
-			}
-		})
+	if err := d.mv(ctx, dir+"/test1", "test2"); err != nil {
+		t.Fatalf("mv test1 test2: %v", err)
 	}
+	got := listing(t, d, dir)
+	if _, ok := got["test1"]; ok {
+		t.Errorf("test1 is still listed")
+	}
+	if _, ok := got["test2"]; !ok {
+		t.Fatalf("test2 is not listed: %v", got)
+	}
+	checkFile(t, d, dir+"/test2", data)
+
+	if err := d.mv(ctx, dir+"/test2", "other"); err == nil {
+		t.Errorf("mv onto an existing file succeeded")
+	}
+	checkFile(t, d, dir+"/test2", data)
+	checkFile(t, d, dir+"/other", other)
 }

@@ -107,16 +107,14 @@ func TestDevice_stressMixed(t *testing.T) {
 	rng := rand.New(rand.NewSource(seed))
 
 	d := openExactDevice(t)
-	defer d.Close()
+	t.Cleanup(func() { d.Close() }) // after the test folder is removed
 	ctx := context.Background()
 
-	const root = "unittest-stress"
+	root := newTestDir(t, d, "stress")
 	dirs := []string{root, root + "/a", root + "/b", root + "/a/c"}
-	for _, dir := range dirs {
+	for _, dir := range dirs[1:] {
 		if err := d.mkdir(ctx, dir); err != nil {
-			if _, lserr := d.listFiles(ctx, dir); lserr != nil {
-				t.Fatalf("setup mkdir(%s): %v (and does not exist: %v)", dir, err, lserr)
-			}
+			t.Fatalf("setup mkdir(%s): %v", dir, err)
 		}
 	}
 

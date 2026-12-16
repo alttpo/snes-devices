@@ -50,19 +50,17 @@ func TestDevice_putFile_thenLS(t *testing.T) {
 		verify, size, float64(size)/1024.0/1024.0)
 
 	d := openExactDevice(t)
+	// registered first, so it runs after the test folder is removed:
 	t.Cleanup(func() { d.Close() })
 	ctx := context.Background()
 
 	// SNFM creates the target folder and each parent in turn:
-	parents := []string{"unittest-snfm", "unittest-snfm/sub"}
+	top := newTestDir(t, d, "snfm")
+	parents := []string{top + "/snfm", top + "/snfm/sub"}
 	dir := parents[len(parents)-1]
 	for _, p := range parents {
 		if err := d.mkdir(ctx, p); err != nil {
-			// error code 1 just means it already exists:
-			if _, lserr := d.listFiles(ctx, p); lserr != nil {
-				t.Fatalf("mkdir(%s): %v (and it does not already exist: %v)", p, err, lserr)
-			}
-			t.Logf("mkdir(%s): already exists", p)
+			t.Fatalf("mkdir(%s): %v", p, err)
 		}
 	}
 
@@ -85,11 +83,6 @@ func TestDevice_putFile_thenLS(t *testing.T) {
 	t.Logf("ls target %q, %d iteration(s)", lsDir, iterations)
 
 	path := dir + "/snfm-test.bin"
-	t.Cleanup(func() {
-		if err := d.rm(context.Background(), path); err != nil {
-			t.Logf("cleanup: rm(%s): %v", path, err)
-		}
-	})
 
 	expected := offsetPattern(size)
 

@@ -35,7 +35,7 @@ func TestDevice_errorPathStaysAligned(t *testing.T) {
 	}
 
 	d := openExactDevice(t)
-	defer d.Close()
+	t.Cleanup(func() { d.Close() }) // after the test folder is removed
 	ctx := context.Background()
 
 	if _, _, rom, err := d.info(ctx); err != nil {
@@ -44,8 +44,9 @@ func TestDevice_errorPathStaysAligned(t *testing.T) {
 		t.Logf("baseline ok, rom=%q", rom)
 	}
 
-	const missingDir = "unittest-does-not-exist-xyz"
-	const missingFile = missingDir + "/nope.bin"
+	// missing for certain: inside a test folder made fresh for this test
+	missingDir := newTestDir(t, d, "errpath") + "/missing"
+	missingFile := missingDir + "/nope.bin"
 
 	start := time.Now()
 	var opErr error
@@ -101,7 +102,7 @@ func TestDevice_errorPathStaysAligned(t *testing.T) {
 // SNI carried on, and the next command's 512 bytes were consumed as file data.
 func TestDevice_putErrorRecovers(t *testing.T) {
 	d := openAutoCloseableDevice(t)
-	defer d.Close()
+	t.Cleanup(func() { d.Close() }) // after the test folder is removed
 
 	ctx := context.Background()
 
@@ -111,7 +112,8 @@ func TestDevice_putErrorRecovers(t *testing.T) {
 		t.Logf("baseline ok: %v", v)
 	}
 
-	const missingFile = "unittest-does-not-exist-xyz/nope.bin"
+	// missing for certain: inside a test folder made fresh for this test
+	missingFile := newTestDir(t, d, "puterr") + "/missing/nope.bin"
 	payload := make([]byte, 4096)
 
 	start := time.Now()
