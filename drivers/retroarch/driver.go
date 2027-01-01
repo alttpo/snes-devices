@@ -28,7 +28,10 @@ const defaultAddressSpace = sni.AddressSpace_SnesABus
 type Driver struct {
 	container devices.DeviceContainer
 
-	detectors []*RAClient
+	// detectLock allows one Detect() at a time. Two of them would share the detectors, and one could replace the
+	// socket of the other between its SetReadDeadline and its read, which then has no deadline and never ends.
+	detectLock sync.Mutex
+	detectors  []*RAClient
 }
 
 func NewDriver(addresses []*net.UDPAddr) *Driver {
@@ -99,6 +102,9 @@ func (d *Driver) openDevice(uri *url.URL) (q devices.Device, err error) {
 }
 
 func (d *Driver) Detect() (devs []devices.DeviceDescriptor, err error) {
+	d.detectLock.Lock()
+	defer d.detectLock.Unlock()
+
 	devicesLock := sync.Mutex{}
 	devs = make([]devices.DeviceDescriptor, 0, len(d.detectors))
 
